@@ -103,9 +103,9 @@ struct LCBrowseGetButton: View {
 
     private var title: String {
         switch state {
-        case .notInstalled: return "FREE"
-        case .installed: return "OPEN"
-        case .updateAvailable: return "UPDATE"
+        case .notInstalled: return "Get"
+        case .installed: return "Open"
+        case .updateAvailable: return "Update"
         }
     }
 
@@ -122,19 +122,100 @@ struct LCBrowseGetButton: View {
                 }
             }
         } label: {
+            // App Store style: grey pill with tinted text in lists,
+            // filled pill on the app page.
             Text(title)
-                .font(.system(size: large ? 15 : 13, weight: .bold))
-                .foregroundColor(.white)
+                .font(.system(size: 16, weight: .bold))
+                .foregroundColor(large ? .white : tint)
                 .lineLimit(1)
-                .padding(.horizontal, large ? 22 : 14)
-                .frame(minWidth: large ? 90 : 72, minHeight: large ? 34 : 30)
-                .background(Capsule().fill(tint))
+                .padding(.horizontal, 18)
+                .frame(minWidth: 76, minHeight: 32)
+                .background(Capsule().fill(large ? tint : Color(.tertiarySystemFill)))
         }
         .buttonStyle(BasicButtonStyle())
         .alert("lc.common.error".loc, isPresented: $missingDownload) {
             Button("lc.common.ok".loc, role: .cancel) {}
         } message: {
             Text("lc.sources.error.missingDownload".loc)
+        }
+    }
+}
+
+// MARK: - Liquid Glass
+
+extension View {
+    /// Liquid Glass on iOS 26 when the system uses it, frosted material otherwise.
+    @ViewBuilder
+    func lcGlass<S: Shape>(_ shape: S, tint: Color? = nil) -> some View {
+        if #available(iOS 26.0, *), SharedModel.isLiquidGlassEnabled {
+            self.glassEffect(Glass.regular.tint(tint).interactive(), in: shape)
+        } else {
+            self
+                .background(shape.fill(tint ?? Color.clear))
+                .background(.ultraThinMaterial, in: shape)
+        }
+    }
+
+    @ViewBuilder
+    func lcGlassID(_ id: String, in namespace: Namespace.ID) -> some View {
+        if #available(iOS 26.0, *), SharedModel.isLiquidGlassEnabled {
+            self.glassEffectID(id, in: namespace)
+        } else {
+            self
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func lcDismissKeyboardOnScroll() -> some View {
+        if #available(iOS 16.0, *) {
+            self.scrollDismissesKeyboard(.immediately)
+        } else {
+            self
+        }
+    }
+}
+
+private struct LCGlassContainer<Content: View>: View {
+    @ViewBuilder let content: Content
+    var body: some View {
+        if #available(iOS 26.0, *), SharedModel.isLiquidGlassEnabled {
+            GlassEffectContainer(spacing: 8) { content }
+        } else {
+            content
+        }
+    }
+}
+
+// MARK: - Categories
+
+struct LCBrowseCategory: Identifiable, Hashable {
+    let id: String
+    let title: String
+    let icon: String
+
+    static let all = LCBrowseCategory(id: "all", title: "All", icon: "square.grid.2x2.fill")
+    static let games = LCBrowseCategory(id: "games", title: "Games", icon: "gamecontroller.fill")
+    static let apps = LCBrowseCategory(id: "apps", title: "Apps", icon: "square.stack.3d.up.fill")
+
+    /// AltStore source categories, in App Store order.
+    static let known: [(String, String, String)] = [
+        ("utilities", "Utilities", "wrench.and.screwdriver.fill"),
+        ("entertainment", "Entertainment", "tv.fill"),
+        ("social", "Social", "bubble.left.and.bubble.right.fill"),
+        ("photo-video", "Photo & Video", "camera.fill"),
+        ("lifestyle", "Lifestyle", "heart.fill"),
+        ("developer", "Developer", "hammer.fill"),
+        ("other", "Other", "ellipsis.circle.fill"),
+    ]
+
+    func matches(_ app: AltStoreSourceApp) -> Bool {
+        switch id {
+        case "all": return true
+        case "games": return app.category == "games"
+        case "apps": return app.category != "games"
+        default: return app.category == id
         }
     }
 }
@@ -147,8 +228,15 @@ struct LCBrowseView: View {
     @StateObject private var searchContext = SearchContext()
     @AppStorage("LCBrowseSourceFilter") private var sourceFilter = ""
     @State private var selectedEntry: LCBrowseEntry?
+    @State private var category: LCBrowseCategory = .all
+    @State private var isSearching = false
+    @State private var isManagingSources = false
+    @State private var errorMessage: String?
+    @State private var handledInitialLink = false
+    @FocusState private var searchFocused: Bool
+    @Namespace private var glassNamespace
 
-    private var allEntries: [LCBrowseEntry] {
+    private var sourceEntries: [LCBrowseEntry] {
         viewModel.sources.flatMap { item -> [LCBrowseEntry] in
             guard let source = item.source else { return [] }
             if !sourceFilter.isEmpty && item.url.absoluteString != sourceFilter { return [] }
@@ -159,11 +247,27 @@ struct LCBrowseView: View {
         }
     }
 
+    private var categories: [LCBrowseCategory] {
+        let present = Set(sourceEntries.compactMap { $0.app.category })
+        var list: [LCBrowseCategory] = [.all]
+        if present.contains("games") { list.append(.games) }
+        list.append(.apps)
+        for (id, title, icon) in LCBrowseCategory.known where present.contains(id) {
+            list.append(LCBrowseCategory(id: id, title: title, icon: icon))
+        }
+        return list
+    }
+
+    private var trimmedQuery: String {
+        searchContext.query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var entries: [LCBrowseEntry] {
         let query = searchContext.debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !query.isEmpty else { return allEntries }
-        return allEntries.filter { entry in
+        return sourceEntries.filter { entry in
             let app = entry.app
+            guard category.matches(app) else { return false }
+            guard !query.isEmpty else { return true }
             return app.name.lowercased().contains(query)
                 || app.bundleIdentifier.lowercased().contains(query)
                 || (app.developerName?.lowercased().contains(query) ?? false)
@@ -179,31 +283,16 @@ struct LCBrowseView: View {
         NavigationView {
             Group {
                 if viewModel.sources.isEmpty {
-                    emptyState(icon: "bag.badge.plus",
-                               text: "Add a source to browse apps.",
-                               showButton: true)
-                } else if allEntries.isEmpty && isLoading {
+                    emptyState
+                } else if sourceEntries.isEmpty && isLoading {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 16) {
-                            ForEach(entries) { entry in
-                                LCBrowseCard(entry: entry)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture { selectedEntry = entry }
-                                    .padding(.horizontal)
-                            }
-                            if entries.isEmpty {
-                                Text("lc.sources.section.noApps".loc)
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, minHeight: 160)
-                            }
-                        }
-                        .padding(.vertical)
-                    }
-                    .refreshable {
-                        await viewModel.refreshAllSources()
-                    }
+                    feed
+                }
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if !viewModel.sources.isEmpty {
+                    topBar
                 }
             }
             .background(
@@ -225,13 +314,38 @@ struct LCBrowseView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     sourceMenu
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        isManagingSources = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("Add Source")
+                }
             }
-            .searchable(text: $searchContext.query, placement: .navigationBarDrawer(displayMode: .always))
         }
         .navigationViewStyle(StackNavigationViewStyle())
+        .sheet(isPresented: $isManagingSources) {
+            ManageSourcesSheet(viewModel: viewModel, isPresented: $isManagingSources) { raw in
+                await addSource(raw)
+            }
+        }
+        .alert("lc.common.error".loc, isPresented: Binding(
+            get: { errorMessage != nil },
+            set: { if !$0 { errorMessage = nil } })
+        ) {
+            Button("lc.common.ok".loc, role: .cancel) { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "")
+        }
         .onAppear {
             if sharedModel.selectedTab == .browse {
                 viewModel.loadSourcesIfNeeded()
+                if !handledInitialLink, let link = sharedModel.deepLink {
+                    handledInitialLink = true
+                    sharedModel.deepLink = nil
+                    handleURL(link)
+                }
             }
         }
         .onChange(of: sharedModel.selectedTab) { tab in
@@ -239,7 +353,197 @@ struct LCBrowseView: View {
                 viewModel.loadSourcesIfNeeded()
             }
         }
+        .onChange(of: sharedModel.deepLink) { link in
+            guard sharedModel.selectedTab == .browse, let link, link.host == "source" else { return }
+            sharedModel.deepLink = nil
+            handleURL(link)
+        }
+        .onChange(of: searchFocused) { focused in
+            if !focused {
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                    isSearching = false
+                }
+            }
+        }
+        .onChange(of: categories) { list in
+            if !list.contains(category) { category = .all }
+        }
     }
+
+    // MARK: Feed
+
+    private var groupedEntries: [(url: URL, name: String, entries: [LCBrowseEntry])] {
+        var order: [URL] = []
+        var groups: [URL: [LCBrowseEntry]] = [:]
+        for entry in entries {
+            if groups[entry.sourceURL] == nil { order.append(entry.sourceURL) }
+            groups[entry.sourceURL, default: []].append(entry)
+        }
+        return order.compactMap { url in
+            guard let list = groups[url], let first = list.first else { return nil }
+            return (url, first.source.name, list)
+        }
+    }
+
+    private var feed: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 30) {
+                ForEach(groupedEntries, id: \.url) { group in
+                    VStack(alignment: .leading, spacing: 0) {
+                        Button {
+                            withAnimation {
+                                let key = group.url.absoluteString
+                                sourceFilter = sourceFilter == key ? "" : key
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(group.name)
+                                    .font(.system(size: 22, weight: .bold))
+                                    .lineLimit(1)
+                                Image(systemName: sourceFilter.isEmpty ? "chevron.right" : "xmark.circle.fill")
+                                    .font(.system(size: 18, weight: .bold))
+                                    .foregroundColor(.secondary)
+                            }
+                            .foregroundColor(.primary)
+                        }
+                        .buttonStyle(BasicButtonStyle())
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 4)
+
+                        ForEach(Array(group.entries.enumerated()), id: \.element.id) { index, entry in
+                            LCBrowseRow(entry: entry, showsDivider: index < group.entries.count - 1)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    searchFocused = false
+                                    selectedEntry = entry
+                                }
+                        }
+                    }
+                }
+                if entries.isEmpty {
+                    Text(trimmedQuery.isEmpty ? "No apps in this category." : "No results for “\(trimmedQuery)”.")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 160)
+                }
+            }
+            .padding(.vertical, 12)
+        }
+        .lcDismissKeyboardOnScroll()
+        .refreshable {
+            await viewModel.refreshAllSources()
+        }
+    }
+
+    // MARK: Top bar (search + categories)
+
+    private var topBar: some View {
+        LCGlassContainer {
+            HStack(spacing: 8) {
+                if isSearching {
+                    searchField
+                } else {
+                    searchButton
+                    categoryChips
+                }
+            }
+        }
+        .padding(.horizontal)
+        .padding(.vertical, 8)
+        .frame(height: 56)
+    }
+
+    private var searchButton: some View {
+        Button {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                isSearching = true
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                searchFocused = true
+            }
+        } label: {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(trimmedQuery.isEmpty ? .primary : .white)
+                .frame(width: 40, height: 40)
+                .contentShape(Circle())
+        }
+        .buttonStyle(BasicButtonStyle())
+        .lcGlass(Circle(), tint: trimmedQuery.isEmpty ? nil : .accentColor)
+        .lcGlassID("search", in: glassNamespace)
+        .accessibilityLabel("Search")
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundColor(.secondary)
+            TextField("Search apps", text: $searchContext.query)
+                .focused($searchFocused)
+                .submitLabel(.search)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .onSubmit { searchFocused = false }
+            if !searchContext.query.isEmpty {
+                Button {
+                    searchContext.query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundColor(.secondary)
+                }
+                .buttonStyle(BasicButtonStyle())
+            }
+        }
+        .padding(.horizontal, 14)
+        .frame(height: 40)
+        .frame(maxWidth: .infinity)
+        .lcGlass(Capsule())
+        .lcGlassID("search", in: glassNamespace)
+        .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .leading)))
+    }
+
+    private var categoryChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                if !trimmedQuery.isEmpty {
+                    // The search is hidden but still filtering: show it as a chip.
+                    HStack(spacing: 6) {
+                        Text("“\(trimmedQuery)”")
+                            .lineLimit(1)
+                        Button {
+                            withAnimation { searchContext.query = "" }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                        }
+                        .buttonStyle(BasicButtonStyle())
+                    }
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
+                    .lcGlass(Capsule(), tint: .accentColor)
+                }
+                ForEach(categories) { item in
+                    let selected = item == category
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) { category = item }
+                    } label: {
+                        Label(item.title, systemImage: item.icon)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(selected ? .white : .primary)
+                            .padding(.horizontal, 14)
+                            .frame(height: 36)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(BasicButtonStyle())
+                    .lcGlass(Capsule(), tint: selected ? .accentColor : nil)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .transition(.opacity)
+    }
+
+    // MARK: Sources
 
     private var sourceMenu: some View {
         Menu {
@@ -249,6 +553,12 @@ struct LCBrowseView: View {
                     Text(item.displayName).tag(item.url.absoluteString)
                 }
             }
+            Divider()
+            Button {
+                isManagingSources = true
+            } label: {
+                Label("Manage Sources", systemImage: "books.vertical")
+            }
         } label: {
             Image(systemName: sourceFilter.isEmpty
                   ? "line.3.horizontal.decrease.circle"
@@ -256,53 +566,77 @@ struct LCBrowseView: View {
         }
     }
 
-    private func emptyState(icon: String, text: String, showButton: Bool) -> some View {
+    private var emptyState: some View {
         VStack(spacing: 12) {
-            Image(systemName: icon)
+            Image(systemName: "bag.badge.plus")
                 .font(.system(size: 48))
                 .foregroundColor(.secondary)
-            Text(text)
+            Text("Add a source to browse apps.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
-            if showButton {
-                Button("Go to Sources") {
-                    sharedModel.selectedTab = .sources
-                }
-                .buttonStyle(.borderedProminent)
+            Button("Add Source") {
+                isManagingSources = true
             }
+            .buttonStyle(.borderedProminent)
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+
+    @MainActor
+    private func addSource(_ raw: String) async -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if let error = await viewModel.addSource(from: trimmed) {
+            errorMessage = error
+            return false
+        }
+        return true
+    }
+
+    /// livecontainer://source?url=... adds a source.
+    private func handleURL(_ url: URL) {
+        guard url.host == "source",
+              let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?.first(where: { $0.name == "url" })?.value else { return }
+        viewModel.loadSourcesIfNeeded()
+        Task { _ = await addSource(value) }
+    }
 }
 
-// MARK: - Feed card
+// MARK: - Feed row (App Store list style)
 
-private struct LCBrowseCard: View {
+private struct LCBrowseRow: View {
     let entry: LCBrowseEntry
+    let showsDivider: Bool
     @AppStorage("dynamicColors") private var dynamicColors = true
-    @Environment(\.colorScheme) private var colorScheme
 
     private var tint: Color {
         LCBrowseTint(app: entry.app, source: entry.source, dynamicColors: dynamicColors).color
     }
 
-    private var developer: String {
-        entry.app.developerName?.isEmpty == false ? entry.app.developerName! : entry.source.name
+    private var subtitle: String {
+        if let subtitle = entry.app.subtitle, !subtitle.isEmpty { return subtitle }
+        if let developer = entry.app.developerName, !developer.isEmpty { return developer }
+        return entry.source.name
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 12) {
-                SourceIconView(url: entry.app.iconURL)
-                    .frame(width: 58, height: 58)
-                    .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        HStack(alignment: .center, spacing: 14) {
+            SourceIconView(url: entry.app.iconURL)
+                .frame(width: 64, height: 64)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.primary.opacity(0.1), lineWidth: 0.5)
+                )
+            HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(entry.app.name)
-                            .font(.system(size: 17, weight: .semibold))
+                            .font(.system(size: 17))
                             .foregroundColor(.primary)
-                            .lineLimit(1)
+                            .lineLimit(2)
                         if entry.app.isBeta {
                             Text("BETA")
                                 .font(.system(size: 9, weight: .heavy))
@@ -312,40 +646,22 @@ private struct LCBrowseCard: View {
                                 .background(Capsule().fill(Color.orange))
                         }
                     }
-                    Text(developer)
-                        .font(.system(size: 13))
+                    Text(subtitle)
+                        .font(.system(size: 15))
                         .foregroundColor(.secondary)
-                        .lineLimit(1)
+                        .lineLimit(2)
                 }
                 Spacer(minLength: 8)
                 LCBrowseGetButton(entry: entry, tint: tint)
             }
-
-            if let subtitle = entry.app.subtitle, !subtitle.isEmpty {
-                Text(subtitle)
-                    .font(.system(size: 14))
-                    .foregroundColor(.primary.opacity(0.85))
-                    .lineLimit(2)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if !entry.app.screenshots.isEmpty {
-                HStack(spacing: 10) {
-                    ForEach(Array(entry.app.screenshots.prefix(2).enumerated()), id: \.offset) { _, url in
-                        LCScreenshotView(url: url)
-                            .frame(maxWidth: .infinity)
-                    }
-                    if entry.app.screenshots.count == 1 {
-                        Color.clear.frame(maxWidth: .infinity)
-                    }
+            .padding(.vertical, 14)
+            .overlay(alignment: .bottom) {
+                if showsDivider {
+                    Divider()
                 }
             }
         }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .fill(tint.opacity(colorScheme == .dark ? 0.28 : 0.18))
-        )
+        .padding(.horizontal, 20)
     }
 }
 
@@ -372,13 +688,14 @@ struct LCScreenshotView: View {
     }
 }
 
-// MARK: - App detail page
+// MARK: - App detail page (App Store layout)
 
 struct LCBrowseAppDetailView: View {
     let entry: LCBrowseEntry
     @AppStorage("dynamicColors") private var dynamicColors = true
     @EnvironmentObject private var sharedModel: SharedModel
     @State private var descriptionExpanded = false
+    @State private var notesExpanded = false
     @State private var previewScreenshot: URL?
 
     private var app: AltStoreSourceApp { entry.app }
@@ -387,27 +704,50 @@ struct LCBrowseAppDetailView: View {
         LCBrowseTint(app: app, source: entry.source, dynamicColors: dynamicColors).color
     }
 
+    private var categoryInfo: (title: String, icon: String)? {
+        guard let id = app.category else { return nil }
+        if id == "games" { return ("Games", "gamecontroller.fill") }
+        if let match = LCBrowseCategory.known.first(where: { $0.0 == id }) {
+            return (match.1, match.2)
+        }
+        return (id.capitalized, "square.grid.2x2.fill")
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 header
-                VStack(alignment: .leading, spacing: 24) {
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+                    .padding(.bottom, 20)
+                Divider().padding(.horizontal, 20)
+                infoStrip
+                Divider().padding(.horizontal, 20)
+                VStack(alignment: .leading, spacing: 32) {
+                    if let latest = app.latestVersion {
+                        whatsNew(latest)
+                    }
                     if !app.screenshots.isEmpty {
-                        screenshots
+                        preview
                     }
                     if let description = app.description, !description.isEmpty {
                         descriptionSection(description)
                     }
-                    if let latest = app.latestVersion {
-                        whatsNew(latest)
-                    }
                     information
                 }
-                .padding(.vertical, 20)
+                .padding(.vertical, 24)
             }
         }
         .navigationBarTitleDisplayMode(.inline)
-        .navigationTitle(app.name)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if #available(iOS 16.0, *) {
+                    ShareLink(item: app.latestVersion?.downloadURL ?? entry.sourceURL) {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                }
+            }
+        }
         .sheet(item: Binding(
             get: { previewScreenshot.map { IdentifiedURL(url: $0) } },
             set: { previewScreenshot = $0?.url }
@@ -416,110 +756,180 @@ struct LCBrowseAppDetailView: View {
         }
     }
 
+    // Big icon, name, subtitle, GET.
     private var header: some View {
-        ZStack(alignment: .bottomLeading) {
-            GeometryReader { proxy in
-                SourceIconView(url: app.iconURL)
-                    .frame(width: proxy.size.width, height: proxy.size.height)
-                    .blur(radius: 40)
-                    .overlay(tint.opacity(0.35))
-                    .clipped()
-            }
-            HStack(alignment: .center, spacing: 16) {
-                SourceIconView(url: app.iconURL)
-                    .frame(width: 96, height: 96)
-                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                    .shadow(color: .black.opacity(0.25), radius: 8, y: 4)
-                VStack(alignment: .leading, spacing: 4) {
+        HStack(alignment: .top, spacing: 18) {
+            SourceIconView(url: app.iconURL)
+                .frame(width: 118, height: 118)
+                .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 26, style: .continuous)
+                        .stroke(Color.primary.opacity(0.1), lineWidth: 0.5)
+                )
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(app.name)
                         .font(.system(size: 22, weight: .bold))
-                        .foregroundColor(.white)
                         .lineLimit(2)
-                    Text(app.developerName ?? entry.source.name)
-                        .font(.system(size: 14))
-                        .foregroundColor(.white.opacity(0.85))
-                        .lineLimit(1)
-                    LCBrowseGetButton(entry: entry, tint: tint, large: true)
-                        .padding(.top, 6)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if app.isBeta {
+                        Text("BETA")
+                            .font(.system(size: 9, weight: .heavy))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(Color.orange))
+                    }
                 }
-                Spacer(minLength: 0)
+                Text(app.subtitle?.isEmpty == false ? app.subtitle! : (app.developerName ?? entry.source.name))
+                    .font(.system(size: 15))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 10)
+                LCBrowseGetButton(entry: entry, tint: tint)
             }
-            .padding(20)
+            .frame(minHeight: 118, alignment: .topLeading)
+            Spacer(minLength: 0)
         }
-        .frame(height: 200)
-        .clipped()
     }
 
-    private var screenshots: some View {
+    // VERSION | SIZE | CATEGORY | DEVELOPER | SOURCE
+    private var infoStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 12) {
-                ForEach(Array(app.screenshots.enumerated()), id: \.offset) { _, url in
-                    LCScreenshotView(url: url)
-                        .frame(height: 380)
-                        .onTapGesture { previewScreenshot = url }
+            HStack(spacing: 0) {
+                if let latest = app.latestVersion {
+                    infoColumn(title: "VERSION", value: Text(latest.version), caption: latest.buildVersion.map { "Build \($0)" } ?? "Latest")
+                    if let size = latest.size, size > 0 {
+                        let parts = (LCBrowseActions.formattedSize(size) ?? "").split(separator: " ", maxSplits: 1)
+                        columnDivider
+                        infoColumn(title: "SIZE", value: Text(String(parts.first ?? "")), caption: parts.count > 1 ? String(parts[1]) : "")
+                    }
+                }
+                if let categoryInfo {
+                    columnDivider
+                    infoColumn(title: "CATEGORY", value: Text(Image(systemName: categoryInfo.icon)), caption: categoryInfo.title)
+                }
+                if let developer = app.developerName, !developer.isEmpty {
+                    columnDivider
+                    infoColumn(title: "DEVELOPER", value: Text(Image(systemName: "person.crop.square")), caption: developer)
+                }
+                columnDivider
+                infoColumn(title: "SOURCE", value: Text(Image(systemName: "books.vertical.fill")), caption: entry.source.name)
+            }
+            .padding(.horizontal, 8)
+        }
+        .padding(.vertical, 14)
+    }
+
+    private func infoColumn(title: String, value: Text, caption: String) -> some View {
+        VStack(spacing: 6) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.secondary)
+            value
+                .font(.system(size: 22, weight: .bold))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+            Text(caption)
+                .font(.system(size: 13))
+                .foregroundColor(.secondary)
+                .lineLimit(1)
+        }
+        .frame(width: 118)
+        .padding(.horizontal, 4)
+    }
+
+    private var columnDivider: some View {
+        Rectangle()
+            .fill(Color.primary.opacity(0.15))
+            .frame(width: 0.5, height: 44)
+    }
+
+    private func whatsNew(_ latest: AltStoreSourceAppVersion) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            NavigationLink {
+                LCBrowseVersionHistoryView(entry: entry, tint: tint)
+            } label: {
+                HStack(spacing: 6) {
+                    Text("What’s New")
+                        .font(.system(size: 22, weight: .bold))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundColor(.secondary)
+                }
+                .foregroundColor(.primary)
+            }
+            .buttonStyle(BasicButtonStyle())
+            HStack {
+                Text("Version \(latest.version)")
+                Spacer()
+                if let date = latest.releaseDate {
+                    Text(Self.relativeFormatter.localizedString(for: date, relativeTo: Date()))
                 }
             }
-            .padding(.horizontal)
+            .font(.system(size: 15))
+            .foregroundColor(.secondary)
+            if let notes = latest.localizedDescription, !notes.isEmpty {
+                expandableText(notes, lines: 3, expanded: $notesExpanded)
+            }
+        }
+        .padding(.horizontal, 20)
+    }
+
+    private var preview: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Preview")
+                .font(.system(size: 22, weight: .bold))
+                .padding(.horizontal, 20)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(Array(app.screenshots.enumerated()), id: \.offset) { _, url in
+                        LCScreenshotView(url: url)
+                            .frame(height: 420)
+                            .onTapGesture { previewScreenshot = url }
+                    }
+                }
+                .padding(.horizontal, 20)
+            }
         }
     }
 
     private func descriptionSection(_ description: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(description)
+        VStack(alignment: .leading, spacing: 8) {
+            expandableText(description, lines: 4, expanded: $descriptionExpanded)
+            Text(app.developerName ?? entry.source.name)
                 .font(.system(size: 15))
-                .lineLimit(descriptionExpanded ? nil : 5)
-                .fixedSize(horizontal: false, vertical: true)
-            if !descriptionExpanded && description.count > 250 {
-                Button("more") {
-                    withAnimation { descriptionExpanded = true }
-                }
-                .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(tint)
-            }
         }
-        .padding(.horizontal)
+        .padding(.horizontal, 20)
     }
 
-    private func whatsNew(_ latest: AltStoreSourceAppVersion) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                Text("What's New")
-                    .font(.system(size: 20, weight: .bold))
-                Spacer()
-                if app.versions.count > 1 {
-                    NavigationLink {
-                        LCBrowseVersionHistoryView(entry: entry, tint: tint)
-                    } label: {
-                        Text("Version History")
-                            .font(.system(size: 15))
-                            .foregroundColor(tint)
-                    }
+    private func expandableText(_ text: String, lines: Int, expanded: Binding<Bool>) -> some View {
+        ZStack(alignment: .bottomTrailing) {
+            Text(text)
+                .font(.system(size: 16))
+                .lineLimit(expanded.wrappedValue ? nil : lines)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if !expanded.wrappedValue && (text.count > lines * 45 || text.filter({ $0 == "\n" }).count >= lines) {
+                Button("more") {
+                    withAnimation { expanded.wrappedValue = true }
                 }
-            }
-            HStack {
-                Text("Version \(latest.version)")
-                    .font(.system(size: 13))
-                    .foregroundColor(.secondary)
-                Spacer()
-                if let date = latest.releaseDate {
-                    Text(date, style: .date)
-                        .font(.system(size: 13))
-                        .foregroundColor(.secondary)
-                }
-            }
-            if let notes = latest.localizedDescription, !notes.isEmpty {
-                Text(notes)
-                    .font(.system(size: 15))
-                    .fixedSize(horizontal: false, vertical: true)
+                .font(.system(size: 16))
+                .foregroundColor(tint)
+                .padding(.leading, 28)
+                .background(
+                    LinearGradient(colors: [Color(.systemBackground).opacity(0), Color(.systemBackground)],
+                                   startPoint: .leading, endPoint: UnitPoint(x: 0.35, y: 0.5))
+                )
             }
         }
-        .padding(.horizontal)
     }
 
     private var information: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Information")
-                .font(.system(size: 20, weight: .bold))
+                .font(.system(size: 22, weight: .bold))
             infoRow("Source", entry.source.name)
             if let developer = app.developerName, !developer.isEmpty {
                 infoRow("Developer", developer)
@@ -530,13 +940,16 @@ struct LCBrowseAppDetailView: View {
                     infoRow("Size", size)
                 }
             }
+            if let categoryInfo {
+                infoRow("Category", categoryInfo.title)
+            }
             infoRow("Bundle ID", app.bundleIdentifier)
             if let installed = LCBrowseActions.installedApp(bundleId: app.bundleIdentifier, in: sharedModel),
                let version = installed.appInfo.version() {
                 infoRow("Installed", version)
             }
         }
-        .padding(.horizontal)
+        .padding(.horizontal, 20)
     }
 
     private func infoRow(_ label: String, _ value: String) -> some View {
@@ -552,6 +965,12 @@ struct LCBrowseAppDetailView: View {
             Divider()
         }
     }
+
+    private static let relativeFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .abbreviated
+        return formatter
+    }()
 }
 
 private struct IdentifiedURL: Identifiable {

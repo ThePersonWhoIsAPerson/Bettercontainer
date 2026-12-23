@@ -33,6 +33,7 @@ struct AltStoreSourceApp: Identifiable, Hashable {
     let versions: [AltStoreSourceAppVersion]
     let latestVersion: AltStoreSourceAppVersion?
     let isBeta: Bool
+    var category: String? = nil
 }
 
 struct AltStoreSource: Identifiable, Hashable {
@@ -75,6 +76,7 @@ private struct AltStoreSourceAppResponse: Decodable {
     let tintColor: String?
     let screenshotURLs: [String]?
     let screenshots: AltStoreScreenshotsResponse?
+    let category: String?
     let versions: [AltStoreSourceAppVersionResponse]?
     
     enum CodingKeys: String, CodingKey {
@@ -92,6 +94,7 @@ private struct AltStoreSourceAppResponse: Decodable {
         case tintColor
         case screenshotURLs
         case screenshots
+        case category
         case versions
     }
 }
@@ -425,7 +428,8 @@ enum AltStoreSourceLoader {
             screenshots: (response.screenshotURLs ?? response.screenshots?.urls ?? []).compactMap { url(for: $0, baseURL: baseURL) },
             versions: versions,
             latestVersion: latest,
-            isBeta: response.beta ?? false
+            isBeta: response.beta ?? false,
+            category: response.category?.lowercased()
         )
     }
     
@@ -767,7 +771,7 @@ struct LCSourcesView: View {
     }
 }
 
-private struct ManageSourcesSheet: View {
+struct ManageSourcesSheet: View {
     @ObservedObject var viewModel: AltStoreSourcesViewModel
     @Binding var isPresented: Bool
     let onAdd: (String) async -> Bool
