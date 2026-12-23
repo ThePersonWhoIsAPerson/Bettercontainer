@@ -70,7 +70,8 @@ final class UnionUpdater: ObservableObject {
     }
 
     func install() {
-        guard UnionAccount.shared.isSignedIn else {
+        // Installing signs in with the saved account by itself.
+        guard UnionAccount.shared.isSignedIn || UnionKeychain.load() != nil else {
             UnionHomeScreen.shared.lastError = "Sign in to your Apple Account in Settings to update Union."
             return
         }

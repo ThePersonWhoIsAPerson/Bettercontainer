@@ -1,6 +1,6 @@
 // swift-tools-version: 6.0
-// Union's on-device anisette: AnisetteKit (AGPL-3.0, by Magesh K) wrapped in a
-// small C-callable dynamic library that Union loads on demand.
+// Union's on-device anisette: Apple's Mac CoreADI under Unicorn, as a small
+// C-callable dynamic library that Union loads on demand.
 import PackageDescription
 
 let package = Package(
@@ -9,11 +9,11 @@ let package = Package(
     products: [
         .library(name: "UnionAnisette", type: .dynamic, targets: ["UnionAnisette"])
     ],
-    dependencies: [
-        // A copy of AnisetteKit with one fix (see AnisetteKit/UNION-CHANGES.md).
-        .package(path: "AnisetteKit")
-    ],
     targets: [
-        .target(name: "UnionAnisette", dependencies: ["AnisetteKit"], swiftSettings: [.swiftLanguageMode(.v5)])
-    ]
+        // Built by .github/build_unicorn.sh (x86 guest, interpreter only: no JIT).
+        .binaryTarget(name: "Unicorn", path: "Unicorn.xcframework"),
+        .target(name: "MacADI", dependencies: ["Unicorn"], path: "Native"),
+        .target(name: "UnionAnisette", dependencies: ["MacADI"], swiftSettings: [.swiftLanguageMode(.v5)])
+    ],
+    cxxLanguageStandard: .cxx17
 )

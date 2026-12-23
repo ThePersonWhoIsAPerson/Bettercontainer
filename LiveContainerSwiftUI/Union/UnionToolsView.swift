@@ -384,7 +384,7 @@ struct UnionDebugView: View {
 
             Section {
                 Button("Reset Anisette Identity") {
-                    UnionOnDeviceAnisette.reset()
+                    UnionOnDeviceAnisette.forgetIdentity()
                     let engine = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
                         .appendingPathComponent("Union/Engine", isDirectory: true)
                     for folder in ["anisette", "anisette-v2"] {
@@ -393,9 +393,9 @@ struct UnionDebugView: View {
                     UnionLog.add("Anisette identity reset (server and on-device)")
                     message = "Anisette was reset. Sign in again."
                 }
-                Button("Download Anisette Libraries Again") {
-                    UnionOnDeviceAnisette.deleteLibraries()
-                    message = "They will be downloaded on the next on-device sign-in."
+                Button("Download Anisette Library Again") {
+                    UnionOnDeviceAnisette.deleteLibrary()
+                    message = "It will be downloaded on the next on-device sign-in."
                 }
                 Button("Sign In Now") {
                     Task {
@@ -470,7 +470,7 @@ struct UnionDebugView: View {
         results.append(("Signing engine", UnionLibrary.engine != nil ? "Loaded" : "Missing from this build", UnionLibrary.engine != nil))
         results.append(("Pairing library", UnionLibrary.device != nil ? "Loaded" : "Missing from this build", UnionLibrary.device != nil))
         results.append(("On-device anisette", UnionOnDeviceAnisette.isAvailable
-                        ? (UnionOnDeviceAnisette.librariesReady ? "Loaded, Apple's libraries downloaded" : "Loaded, libraries not downloaded yet")
+                        ? (UnionOnDeviceAnisette.libraryReady ? "Loaded, Apple's library downloaded" : "Loaded, library not downloaded yet")
                         : "Not in this build", UnionOnDeviceAnisette.isAvailable ? true : nil))
         results.append(("Pairing file", UnionDevice.hasPairingFile ? "Found" : "Missing: pair in Settings → Pairing & JIT", UnionDevice.hasPairingFile))
         checks = results
@@ -608,7 +608,7 @@ struct UnionClientConfigView: View {
                 HStack {
                     Text("On-device identifier")
                     Spacer()
-                    Text(UserDefaults.standard.string(forKey: "UnionAnisetteIdentifier")?.lowercased() ?? "Not made yet")
+                    Text(UserDefaults.standard.string(forKey: UnionOnDeviceAnisette.identifierKey)?.lowercased() ?? "Not made yet")
                         .font(.caption.monospaced())
                         .foregroundColor(.secondary)
                         .lineLimit(1)
@@ -628,8 +628,7 @@ struct UnionClientConfigView: View {
                 }
                 Button("Forget All Identities", role: .destructive) {
                     for folder in identityFolders { try? FileManager.default.removeItem(at: folder) }
-                    UnionOnDeviceAnisette.reset()
-                    UserDefaults.standard.removeObject(forKey: "UnionAnisetteIdentifier")
+                    UnionOnDeviceAnisette.forgetIdentity()
                     UnionLog.add("Forgot all anisette identities")
                     message = "All identities forgotten. The next sign-in makes new ones."
                 }

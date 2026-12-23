@@ -9,7 +9,7 @@
 //    certificates, App IDs, device registration, signing.
 //  - Union Device (libUnionPairing.dylib, StikDebug's idevice library):
 //    pairing, installing over the RemotePairing tunnel, launching for JIT.
-//  - UnionAnisette.framework (AnisetteKit): optional on-device anisette.
+//  - UnionAnisette.framework (Apple's Mac CoreADI, emulated): on-device anisette.
 //
 
 import Foundation
@@ -18,6 +18,7 @@ import Security
 import SwiftUI
 import UIKit
 import Compression
+import CryptoKit
 
 // MARK: - Libraries
 
@@ -305,219 +306,137 @@ enum UnionOnDeviceAnisette {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Union/Anisette", isDirectory: true)
     }
-    /// "lib-pinned": 1.0.4 saved Apple's newer libraries in "lib"; they are not reused.
-    static var libraries: URL { root.appendingPathComponent("lib-pinned", isDirectory: true) }
-    static var provisioning: URL { root.appendingPathComponent("provisioning", isDirectory: true) }
+    private static var libraryFolder: URL { root.appendingPathComponent("mac-lib", isDirectory: true) }
+    static var library: URL { libraryFolder.appendingPathComponent("CoreADI") }
+    static var provisioning: URL { root.appendingPathComponent("mac-identity", isDirectory: true) }
 
-    /// A stable identifier for this install (lowercase on the wire).
+    /// Up to 1.0.10 Union used Apple's Android libraries, whose identities
+    /// Apple refuses at sign-in. Their files and identity are not reused.
+    static let identifierKey = "UnionMacAnisetteIdentifier"
+    private static func removeAndroidFiles() {
+        for name in ["lib", "lib-pinned", "provisioning"] {
+            try? FileManager.default.removeItem(at: root.appendingPathComponent(name))
+        }
+        UserDefaults.standard.removeObject(forKey: "UnionAnisetteIdentifier")
+    }
+
+    /// The UUID this iPhone's anisette identity is made from.
     static var identifier: String {
-        let key = "UnionAnisetteIdentifier"
-        if let value = UserDefaults.standard.string(forKey: key) { return value }
+        if let value = UserDefaults.standard.string(forKey: identifierKey) { return value }
         let value = UUID().uuidString
-        UserDefaults.standard.set(value, forKey: key)
+        UserDefaults.standard.set(value, forKey: identifierKey)
         return value
     }
 
-    static let requiredLibraries = ["libCoreADI.so", "libstoreservicescore.so"]
-    static var librariesReady: Bool {
-        requiredLibraries.allSatisfy { FileManager.default.fileExists(atPath: libraries.appendingPathComponent($0).path) }
-            && hasPinnedCoreADI
+    /// Forgets the identity; the next request makes a new one.
+    static func forgetIdentity() {
+        reset()
+        UserDefaults.standard.removeObject(forKey: identifierKey)
     }
 
-    /// SideStore's pinned libCoreADI.so is 2,156,064 bytes. Apple's newer one
-    /// (1,792,592 bytes, saved by 1.0.5 as a fallback) makes Apple answer 401.
-    static let pinnedCoreADISize = 2_156_064
-    static var hasPinnedCoreADI: Bool {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: libraries.appendingPathComponent("libCoreADI.so").path)
-        return (attributes?[.size] as? NSNumber)?.intValue == pinnedCoreADISize
+    // Apple's Mac CoreADI, taken out of Apple's own iTunes 12.8.3 installer
+    // with a range request (3.5 MB of it). Source of the offsets and hashes:
+    // github.com/jbisfun/omnisette, checked against Apple's file on 2026-12-24.
+    private static let installerURL = URL(string: "https://secure-appldnld.apple.com/itunes12/041-56365-20210413-79A5AC6D-6B0A-46EC-B399-5A381183E3BE/iTunes12.8.3.dmg")!
+    private static let payloadOffset = 184_678_769
+    private static let payloadLength = 3_471_595
+    private static let payloadHash = "8a6c068c95036326eb2d2885fa60912ed0f7229d0939ae92934a70a3bb6cf025"
+    private static let libraryHash = "2eafc3c79c7f41a8afbfbeaaf23ee5dab5ad5bda55ec8e54dbc0ddf1d20ce630"
+    private static let libraryPath = "System/Library/PrivateFrameworks/CoreADI.framework/Versions/A/CoreADI"
+
+    private static func sha256(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Unpacks the two libraries from zip data held in memory.
-    private static func unzipLibraries(_ zip: Data) throws -> [String: Data] {
-        func u16(_ o: Int) -> Int { Int(zip[zip.startIndex + o]) | Int(zip[zip.startIndex + o + 1]) << 8 }
-        func u32(_ o: Int) -> Int { u16(o) | u16(o + 2) << 16 }
-        guard let eocdRange = zip.range(of: Data([0x50, 0x4b, 0x05, 0x06]), options: .backwards) else {
-            throw UnionError("The anisette library package is damaged.")
-        }
-        let e = eocdRange.lowerBound - zip.startIndex
-        let count = u16(e + 10), cdOffset = u32(e + 16)
-        var p = cdOffset
-        var found: [String: Data] = [:]
-        for _ in 0..<count {
-            guard p + 46 <= zip.count, u32(p) == 0x02014b50 else { break }
-            let method = u16(p + 10), compressed = u32(p + 20), size = u32(p + 24)
-            let nameLength = u16(p + 28), extra = u16(p + 30), comment = u16(p + 32), offset = u32(p + 42)
-            let name = String(decoding: zip[(zip.startIndex + p + 46)..<(zip.startIndex + p + 46 + nameLength)], as: UTF8.self)
-            p += 46 + nameLength + extra + comment
-            let file = String(name.split(separator: "/").last ?? "")
-            guard !name.hasPrefix("__MACOSX"), requiredLibraries.contains(file) else { continue }
-            let start = offset + 30 + u16(offset + 26) + u16(offset + 28)
-            let payload = zip[(zip.startIndex + start)..<(zip.startIndex + start + compressed)]
-            found[file] = try inflate(payload, method: method, size: size, name: file)
-        }
-        return found
-    }
+    /// The file is only ever saved after its hash was checked.
+    static var libraryReady: Bool { FileManager.default.fileExists(atPath: library.path) }
 
-    private static func inflate(_ data: Data, method: Int, size: Int, name: String) throws -> Data {
-        if method == 0 { return Data(data) }
-        guard method == 8 else { throw UnionError("\(name) uses an unknown compression.") }
-        var buffer = Data(count: size)
-        let written = buffer.withUnsafeMutableBytes { dst in
-            data.withUnsafeBytes { src in
-                compression_decode_buffer(dst.bindMemory(to: UInt8.self).baseAddress!, size,
-                                          src.bindMemory(to: UInt8.self).baseAddress!, data.count,
-                                          nil, COMPRESSION_ZLIB)
-            }
-        }
-        guard written == size else { throw UnionError("Could not unpack \(name).") }
-        return buffer
-    }
-
-    /// SideStore's pinned copy of the ADI libraries (the version AnisetteKit is
-    /// made for). Apple's current Android libraries make data that Apple's
-    /// provisioning answers with HTTP 401.
-    static let pinnedLibrariesURL = URL(string: "https://zzz.haus/oda.json")!
-
-    private static func downloadPinnedLibraries() throws -> [String: Data] {
+    private static func downloadPayload() throws -> Data {
         final class Box: @unchecked Sendable { var data: Data?; var error: Error? }
-        let box = Box()
-        let done = DispatchSemaphore(value: 0)
-        var request = URLRequest(url: pinnedLibrariesURL)
-        request.timeoutInterval = 60
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 120
-        // The file is ~3.5 MB from one small server; retry dropped connections.
-        for attempt in 1...5 where box.data == nil {
-            if attempt > 1 { UnionLog.add("Pinned libraries: retry \(attempt)"); Thread.sleep(forTimeInterval: 2) }
-            URLSession.shared.dataTask(with: request) { data, response, error in
-                if let data, (response as? HTTPURLResponse)?.statusCode == 200 { box.data = data } else { box.error = error }
-                done.signal()
-            }.resume()
-            done.wait()
-        }
-        guard let data = box.data,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let payload = (json["l"] ?? json["payload"] ?? json["data"]) as? String,
-              let zip = Data(base64Encoded: payload, options: .ignoreUnknownCharacters) else {
-            throw box.error ?? UnionError("The pinned anisette libraries could not be read.")
-        }
-        return try unzipLibraries(zip)
-    }
-
-    /// Downloads the two ADI libraries: SideStore's pinned copy first, then
-    /// Apple's own Android Apple Music package as a fallback.
-    static func downloadLibraries() throws {
-        if librariesReady { return }
-        if FileManager.default.fileExists(atPath: libraries.path) {
-            // Apple's newer libraries (saved as a fallback by 1.0.5) always get
-            // HTTP 401 from Apple: replace them, and set up a new identity.
-            UnionLog.add("Replacing the saved anisette libraries with the pinned ones")
-            try? FileManager.default.removeItem(at: libraries)
-            reset()
-            UserDefaults.standard.removeObject(forKey: "UnionAnisetteIdentifier")
-        }
-        try FileManager.default.createDirectory(at: libraries, withIntermediateDirectories: true)
-        do {
-            UnionLog.add("Downloading the pinned anisette libraries from \(pinnedLibrariesURL.host ?? "")")
-            let files = try downloadPinnedLibraries()
-            guard requiredLibraries.allSatisfy({ files[$0] != nil }) else { throw UnionError("The pinned package is missing a library.") }
-            for (name, data) in files {
-                try data.write(to: libraries.appendingPathComponent(name), options: .atomic)
-                UnionLog.add("Saved \(name) (\(data.count) bytes, pinned)")
-            }
-        } catch {
-            // Apple's own newer libraries are not used: Apple rejects them (401).
-            UnionLog.add("Pinned libraries failed: \(error.localizedDescription)")
-            throw UnionError("Couldn't download the anisette libraries (\(error.localizedDescription)). Try again, ideally on Wi-Fi.")
-        }
-    }
-
-    /// Downloads only Apple's two ADI libraries out of Apple's own Android
-    /// Apple Music package (about 2.3 MB, using range requests).
-    private static func downloadApkLibraries() throws {
-        let apk = URL(string: "https://apps.mzstatic.com/content/android-apple-music-apk/applemusic.apk")!
-        final class Box: @unchecked Sendable {
-            var data: Data?
-            var error: Error?
-            var length = 0
-        }
-        func fetch(_ range: ClosedRange<Int>) throws -> Data {
-            var request = URLRequest(url: apk)
-            request.setValue("bytes=\(range.lowerBound)-\(range.upperBound)", forHTTPHeaderField: "Range")
-            // Apple's CDN labels byte ranges of a gzip'd copy as gzip, which
-            // iOS can't decode ("cannot decode raw data"). Ask for the plain file.
-            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-            request.timeoutInterval = 60
+        var request = URLRequest(url: installerURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
+        request.setValue("bytes=\(payloadOffset)-\(payloadOffset + payloadLength - 1)", forHTTPHeaderField: "Range")
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        var lastError: Error?
+        for attempt in 1...4 {
+            if attempt > 1 { UnionLog.add("Apple's Mac library: retry \(attempt)"); Thread.sleep(forTimeInterval: 2) }
             let box = Box()
             let done = DispatchSemaphore(value: 0)
-            URLSession.shared.dataTask(with: request) { data, response, error in
-                if let data, (response as? HTTPURLResponse)?.statusCode == 206 { box.data = data }
-                else { box.error = error ?? UnionError("Apple's server did not return the libraries.") }
+            // To a file, so a server that ignores the range can't fill memory.
+            URLSession.shared.downloadTask(with: request) { file, response, error in
+                if let file, (response as? HTTPURLResponse)?.statusCode == 206 { box.data = try? Data(contentsOf: file) }
+                box.error = error
                 done.signal()
             }.resume()
             done.wait()
-            if let data = box.data { return data }
-            throw box.error ?? UnionError("Download failed")
+            if let data = box.data, data.count == payloadLength, sha256(data) == payloadHash { return data }
+            lastError = box.error ?? UnionError("Apple's server sent something unexpected.")
         }
-        func u16(_ d: Data, _ o: Int) -> Int { Int(d[d.startIndex + o]) | Int(d[d.startIndex + o + 1]) << 8 }
-        func u32(_ d: Data, _ o: Int) -> Int { u16(d, o) | u16(d, o + 2) << 16 }
+        throw lastError ?? UnionError("Download failed.")
+    }
 
-        // Size from a 1-byte range request.
-        var head = URLRequest(url: apk); head.httpMethod = "HEAD"
-        head.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        let sizeBox = Box()
-        let sem = DispatchSemaphore(value: 0)
-        URLSession.shared.dataTask(with: head) { _, response, _ in
-            sizeBox.length = Int((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Length") ?? "") ?? 0
-            sem.signal()
-        }.resume()
-        sem.wait()
-        let total = sizeBox.length
-        guard total > 65536 else { throw UnionError("Could not reach Apple's download server.") }
+    /// gzip -> cpio -> universal Mach-O -> its x86_64 part. The payload's hash
+    /// was checked, so its layout is known; every read is still bounds-checked.
+    private static func extractLibrary(_ payload: Data) throws -> Data {
+        let damaged = UnionError("Apple's Mac library package is damaged.")
+        let gz = [UInt8](payload)
+        guard gz.count > 18, gz[0] == 0x1f, gz[1] == 0x8b, gz[2] == 8, gz[3] == 0 else { throw damaged }
+        let size = gz.suffix(4).reversed().reduce(0) { $0 << 8 | Int($1) }
+        guard size > 0, size < 64 << 20 else { throw damaged }
+        var cpio = [UInt8](repeating: 0, count: size)
+        let written = gz.withUnsafeBufferPointer { src in
+            cpio.withUnsafeMutableBufferPointer { dst in
+                compression_decode_buffer(dst.baseAddress!, size, src.baseAddress! + 10, gz.count - 18, nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard written == size else { throw damaged }
 
-        let tail = try fetch((total - 65536)...(total - 1))
-        guard let eocd = tail.range(of: Data([0x50, 0x4b, 0x05, 0x06]), options: .backwards)?.lowerBound else {
-            throw UnionError("Unexpected package format.")
+        func octal(_ range: Range<Int>) throws -> Int {
+            guard range.upperBound <= cpio.count,
+                  let value = Int(String(decoding: cpio[range], as: UTF8.self), radix: 8) else { throw damaged }
+            return value
         }
-        let e = eocd - tail.startIndex
-        let cdSize = u32(tail, e + 12), cdOffset = u32(tail, e + 16)
-        let directory = try fetch(cdOffset...(cdOffset + cdSize - 1))
-        var p = 0
-        var entries: [String: (method: Int, compressed: Int, size: Int, offset: Int)] = [:]
-        while p + 46 <= directory.count, u32(directory, p) == 0x02014b50 {
-            let method = u16(directory, p + 10), compressed = u32(directory, p + 20), size = u32(directory, p + 24)
-            let nameLength = u16(directory, p + 28), extra = u16(directory, p + 30), comment = u16(directory, p + 32)
-            let offset = u32(directory, p + 42)
-            let nameData = directory.subdata(in: (directory.startIndex + p + 46)..<(directory.startIndex + p + 46 + nameLength))
-            let name = String(decoding: nameData, as: UTF8.self)
-            if name.hasPrefix("lib/arm64-v8a/"), let file = name.split(separator: "/").last, requiredLibraries.contains(String(file)) {
-                entries[String(file)] = (method, compressed, size, offset)
-            }
-            p += 46 + nameLength + extra + comment
+        var offset = 0
+        var fat: ArraySlice<UInt8> = []
+        while fat.isEmpty {
+            guard offset + 76 <= cpio.count, cpio[offset..<(offset + 6)].elementsEqual("070707".utf8) else { throw damaged }
+            let nameLength = try octal((offset + 59)..<(offset + 65)), fileSize = try octal((offset + 65)..<(offset + 76))
+            let start = offset + 76 + nameLength
+            guard nameLength > 0, start + fileSize <= cpio.count else { throw damaged }
+            var name = String(decoding: cpio[(offset + 76)..<(start - 1)], as: UTF8.self)
+            if name.hasPrefix("./") { name.removeFirst(2) }
+            if name == "TRAILER!!!" { throw damaged }
+            if name == libraryPath { fat = cpio[start..<(start + fileSize)] }
+            offset = start + fileSize
         }
-        try FileManager.default.createDirectory(at: libraries, withIntermediateDirectories: true)
-        for library in requiredLibraries {
-            guard let entry = entries[library] else { throw UnionError("\(library) was not found in Apple's package.") }
-            let local = try fetch(entry.offset...(entry.offset + 29))
-            let dataStart = entry.offset + 30 + u16(local, 26) + u16(local, 28)
-            let compressed = try fetch(dataStart...(dataStart + entry.compressed - 1))
-            let output: Data
-            if entry.method == 8 {
-                var buffer = Data(count: entry.size)
-                let written = buffer.withUnsafeMutableBytes { dst in
-                    compressed.withUnsafeBytes { src in
-                        compression_decode_buffer(dst.bindMemory(to: UInt8.self).baseAddress!, entry.size,
-                                                  src.bindMemory(to: UInt8.self).baseAddress!, compressed.count,
-                                                  nil, COMPRESSION_ZLIB)
-                    }
-                }
-                guard written == entry.size else { throw UnionError("Could not unpack \(library).") }
-                output = buffer
-            } else {
-                output = compressed
-            }
-            try output.write(to: libraries.appendingPathComponent(library), options: .atomic)
-            UnionLog.add("Saved \(library) (\(output.count) bytes)")
+        func word(_ o: Int) throws -> Int {
+            let i = fat.startIndex + o
+            guard i + 4 <= fat.endIndex else { throw damaged }
+            return fat[i..<(i + 4)].reduce(0) { $0 << 8 | Int($1) }
+        }
+        guard try word(0) == 0xcafebabe else { throw damaged }
+        for index in 0..<min(try word(4), 8) {
+            let entry = 8 + index * 20
+            guard try word(entry) == 0x01000007 else { continue }
+            let start = fat.startIndex + (try word(entry + 8)), length = try word(entry + 12)
+            guard start + length <= fat.endIndex else { throw damaged }
+            let data = Data(fat[start..<(start + length)])
+            guard sha256(data) == libraryHash else { throw damaged }
+            return data
+        }
+        throw damaged
+    }
+
+    static func downloadLibrary() throws {
+        if libraryReady { return }
+        removeAndroidFiles()
+        UnionLog.add("Downloading Apple's Mac anisette library from \(installerURL.host ?? "Apple")")
+        do {
+            let data = try extractLibrary(try downloadPayload())
+            try FileManager.default.createDirectory(at: libraryFolder, withIntermediateDirectories: true)
+            try data.write(to: library, options: .atomic)
+            UnionLog.add("Saved Apple's Mac anisette library (\(data.count) bytes, checked)")
+        } catch {
+            throw UnionError("Couldn't download Apple's anisette library (\(error.localizedDescription)). Try again, ideally on Wi-Fi.")
         }
     }
 
@@ -525,20 +444,20 @@ enum UnionOnDeviceAnisette {
         guard let fn = UnionLibrary.symbol(UnionLibrary.anisette, "union_anisette_headers", as: HeadersFn.self) else {
             return ["error": "On-device anisette is not included in this build."]
         }
-        do { try downloadLibraries() } catch {
+        do { try downloadLibrary() } catch {
             UnionLog.add("Anisette library download failed: \(error)")
             return ["error": error.localizedDescription]
         }
         let result = UnionLibrary.json(provisioning.path.withCString { prov in
-            libraries.path.withCString { lib in identifier.withCString { fn(prov, lib, $0) } }
+            library.path.withCString { lib in identifier.withCString { fn(prov, lib, $0) } }
         })
         if let error = result["error"] { UnionLog.add("On-device anisette error: \(error)") }
         else { UnionLog.add("On-device anisette headers ready") }
         return result
     }
 
-    static func deleteLibraries() {
-        try? FileManager.default.removeItem(at: libraries)
+    static func deleteLibrary() {
+        try? FileManager.default.removeItem(at: libraryFolder)
     }
 
     static func reset() {
@@ -567,17 +486,6 @@ enum UnionAnisetteConfig {
         let v = UserDefaults.standard.string(forKey: userAgentKey) ?? ""
         return v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultUserAgent : v
     }
-    /// On-device uses AnisetteKit's own Mac identity, like SideStore, unless
-    /// Client Config was changed by hand.
-    static let onDeviceDefaultClientInfo = defaultClientInfo
-    static let onDeviceDefaultUserAgent = defaultUserAgent
-    static var onDeviceClientInfo: String {
-        clientInfo == defaultClientInfo ? onDeviceDefaultClientInfo : clientInfo
-    }
-    static var onDeviceUserAgent: String {
-        userAgent == defaultUserAgent ? onDeviceDefaultUserAgent : userAgent
-    }
-
     static var attempts: Int {
         let v = UserDefaults.standard.integer(forKey: attemptsKey)
         return v == 0 ? 6 : min(max(v, 1), 20)
@@ -593,8 +501,8 @@ enum UnionAnisetteConfig {
                 UnionLibrary.symbol(UnionLibrary.engine, "ue_set_client_info", as: SetClient.self)?(i, a)
             }
         }
-        onDeviceClientInfo.withCString { i in
-            onDeviceUserAgent.withCString { a in
+        info.withCString { i in
+            agent.withCString { a in
                 UnionLibrary.symbol(UnionLibrary.anisette, "union_anisette_set_client", as: SetClient.self)?(i, a)
             }
         }
@@ -681,7 +589,7 @@ final class UnionAccount: ObservableObject {
     /// Built-in anisette servers offered in Settings (only the chosen one is used).
     nonisolated static let builtInAnisetteServers = ["https://ani.sidestore.io", "https://litnis.xyz/ani"]
     nonisolated static let defaultAnisetteURL = builtInAnisetteServers[0]
-    /// The identity Apple accepts with anisette from servers and AnisetteKit
+    /// The identity Apple accepts with anisette from servers and from this iPhone
     /// (newer ones give -29004 / -20970 / -22410). Matches the engine.
     nonisolated static let legacyClientInfo = "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
     nonisolated static let legacyUserAgent = "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"
@@ -793,11 +701,10 @@ final class UnionAccount: ObservableObject {
             return UnionOnDeviceAnisette.headers()
         case "anisette.clientInfo":
             // Must match what UnionAnisette sends with its headers.
-            return ["client_info": UnionAnisetteConfig.onDeviceClientInfo, "user_agent": UnionAnisetteConfig.onDeviceUserAgent]
+            return ["client_info": UnionAnisetteConfig.clientInfo, "user_agent": UnionAnisetteConfig.userAgent]
         case "anisette.newIdentity":
             // Apple rejected this identity (-29004): forget it and make a new one.
-            UnionOnDeviceAnisette.reset()
-            UserDefaults.standard.removeObject(forKey: "UnionAnisetteIdentifier")
+            UnionOnDeviceAnisette.forgetIdentity()
             UnionLog.add("On-device anisette: new identity after Apple rejected the old one")
             return ["ok": true]
         case "anisette.reset":

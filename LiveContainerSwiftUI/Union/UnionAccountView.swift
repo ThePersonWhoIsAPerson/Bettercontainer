@@ -121,7 +121,7 @@ struct UnionAccountSection: View {
             } footer: {
                 Text(account.anisetteMode == .server
                      ? "Apple needs anisette data to sign in. Apple accepts or rejects each new anisette identity for good (-29004). Union keeps an accepted one, makes a new one when rejected, and you can import a known-good one in Client Config."
-                     : "On-device anisette makes it on this iPhone with Apple's ADI libraries (downloaded once, about 3.5 MB). Apple accepts or rejects each new identity; Union starts a completely fresh one each time, up to the Identities to Try in Client Config.")
+                     : "On-device anisette makes it on this iPhone with Apple's own Mac library (downloaded from Apple once, about 3.5 MB). Apple accepts or rejects each new identity; Union starts a completely fresh one each time, up to the Identities to Try in Client Config.")
             }
 
             Section {

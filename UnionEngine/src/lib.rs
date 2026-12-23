@@ -183,7 +183,7 @@ fn unix(date: Option<plist::Date>) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Apple only accepts anisette from these servers (and from AnisetteKit) with
+/// Apple only accepts anisette from these servers (and on-device) with
 /// an older Mac identity; newer client strings give -29004 / -20970 / -22410.
 /// Tested against gsa.apple.com on 2026-12-24.
 static CLIENT_OVERRIDE: Mutex<Option<(String, String)>> = Mutex::new(None);
@@ -236,7 +236,7 @@ fn describe(report: &Report) -> String {
     lines.join(" — ")
 }
 
-// MARK: - On-device anisette (AnisetteKit in Union, reached through the question callback)
+// MARK: - On-device anisette (UnionAnisette.framework, reached through the question callback)
 
 struct OnDeviceAnisette;
 
@@ -290,7 +290,7 @@ impl AnisetteProvider for OnDeviceAnisette {
     }
 
     async fn provision(&mut self, _gs: &Arc<GrandSlam>, force: bool) -> Result<(), Report> {
-        // AnisetteKit provisions itself on the first headers request.
+        // UnionAnisette provisions itself on the first headers request.
         if force {
             tokio::task::spawn_blocking(|| {
                 question().and_then(|q| q.ask(json!({ "kind": "anisette.reset" })))

@@ -18,7 +18,7 @@ bash .github/build_union_pairing.sh "$APP"
 # Union Engine: Apple Account sign-in, certificates and signing (isideload)
 bash .github/build_union_engine.sh "$APP" || exit 1
 
-# Union Anisette: optional on-device anisette (AnisetteKit); never fails the build
+# Union Anisette: on-device anisette; never fails the build
 bash .github/build_union_anisette.sh "$APP" || true
 
 # package
