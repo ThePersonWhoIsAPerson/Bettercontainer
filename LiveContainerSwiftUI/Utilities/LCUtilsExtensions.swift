@@ -6,6 +6,7 @@
 //
 
 import LocalAuthentication
+import UIKit
 
 extension LCUtils {
     public static let appGroupUserDefault = UserDefaults.init(suiteName: LCSharedUtils.appGroupID()) ?? UserDefaults.standard
@@ -217,6 +218,12 @@ extension LCUtils {
         
         guard let groupUserDefaults = UserDefaults(suiteName: LCSharedUtils.appGroupID()),
               let jitEnabler = JITEnablerType(rawValue: groupUserDefaults.integer(forKey: "LCJITEnablerType")) else {
+            return false
+        }
+
+        if jitEnabler == .BuiltInStikJIT {
+            // On iOS 17.4+ JIT apps launch as a LiveProcess and never get here.
+            onServerMessage?("Built-in StikJIT requires iOS 17.4 or later. Please choose another JIT method in Settings.")
             return false
         }
         
@@ -521,6 +528,167 @@ extension LCUtils {
         
         Task {
             try await sideStoreApp.runApp(bundleIdOverride: "builtinSideStore", urlStr: urlStr)
+        }
+    }
+}
+
+// MARK: - Built-in StikJIT
+//
+// Enables JIT for a guest's LiveProcess directly from LiveContainer, without
+// switching to StikDebug. StikJIT lives in Frameworks/libLCStikJIT.dylib (see
+// StikJITBridge/), loaded on demand so LiveContainer still runs below iOS 17.4.
+
+enum LCBuiltInJIT {
+    private typealias LogCallback = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>) -> Void
+    private typealias EnableFn = @convention(c) (Int32, UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>?, Bool, UnsafeMutableRawPointer?, LogCallback?) -> UnsafeMutablePointer<CChar>?
+    private typealias PrepareFn = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafeMutableRawPointer?, LogCallback?) -> UnsafeMutablePointer<CChar>?
+    private typealias ResetFn = @convention(c) (UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+    private typealias TXMFn = @convention(c) () -> Int32
+
+    /// StikJIT's blocking calls must run in order on one serial queue.
+    private static let queue = DispatchQueue(label: "com.kdt.livecontainer.builtin-stikjit", qos: .userInitiated)
+
+    private final class LogBox {
+        let handler: (String) -> Void
+        init(_ handler: @escaping (String) -> Void) { self.handler = handler }
+    }
+    private static let logTrampoline: LogCallback = { context, message in
+        guard let context else { return }
+        Unmanaged<LogBox>.fromOpaque(context).takeUnretainedValue().handler(String(cString: message))
+    }
+
+    static var isSelected: Bool {
+        LCUtils.appGroupUserDefault.integer(forKey: "LCJITEnablerType") == JITEnablerType.BuiltInStikJIT.rawValue
+    }
+
+    static var stikJITDirectory: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("StikJIT")
+    }
+    static var pairingFileURL: URL { stikJITDirectory.appendingPathComponent("pairingFile.plist") }
+    static var hasPairingFile: Bool { FileManager.default.isReadableFile(atPath: pairingFileURL.path) }
+    private static var ddiDirectory: URL {
+        FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("StikJIT")
+    }
+
+    private static var loadError: String?
+    private static let handle: UnsafeMutableRawPointer? = {
+        guard #available(iOS 17.4, *) else {
+            loadError = "Built-in StikJIT requires iOS 17.4 or later."
+            return nil
+        }
+        guard let frameworks = Bundle.main.privateFrameworksPath else {
+            loadError = "Could not find LiveContainer's Frameworks folder."
+            return nil
+        }
+        let path = (frameworks as NSString).appendingPathComponent("libLCStikJIT.dylib")
+        guard let h = dlopen(path, RTLD_NOW | RTLD_LOCAL) else {
+            loadError = "Could not load Built-in StikJIT: \(String(cString: dlerror()))"
+            return nil
+        }
+        return h
+    }()
+
+    private static func symbol<T>(_ name: String, as: T.Type) throws -> T {
+        guard let handle else { throw loadError ?? "Built-in StikJIT is unavailable." }
+        guard let sym = dlsym(handle, name) else { throw "Built-in StikJIT is missing \(name)." }
+        return unsafeBitCast(sym, to: T.self)
+    }
+
+    private static func consume(_ error: UnsafeMutablePointer<CChar>?) -> String? {
+        guard let error else { return nil }
+        defer { free(error) }
+        return String(cString: error)
+    }
+
+    /// "Present", "Not Present" or "Unknown".
+    static var txmStatus: String {
+        guard let fn = try? symbol("lc_stikjit_txm_present", as: TXMFn.self) else { return "Unknown" }
+        switch fn() {
+        case 1: return "Present"
+        case 0: return "Not Present"
+        default: return "Unknown"
+        }
+    }
+
+    static func importPairingFile(from url: URL) throws {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        let data = try Data(contentsOf: url)
+        // A pairing file is a property list; reject anything else early.
+        _ = try PropertyListSerialization.propertyList(from: data, format: nil)
+        try FileManager.default.createDirectory(at: stikJITDirectory, withIntermediateDirectories: true)
+        try data.write(to: pairingFileURL, options: .atomic)
+    }
+
+    private static func run(_ body: @escaping () throws -> String?) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    if let error = try body() {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume()
+                    }
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// Mounts the Developer Disk Image ahead of time. Optional: enable() does this too.
+    static func prepare(log: @escaping (String) -> Void) async throws {
+        let fn = try symbol("lc_stikjit_prepare", as: PrepareFn.self)
+        let box = Unmanaged.passRetained(LogBox(log))
+        defer { box.release() }
+        try await run {
+            pairingFileURL.path.withCString { pairing in
+                ddiDirectory.path.withCString { ddi in
+                    consume(fn(pairing, ddi, box.toOpaque(), logTrampoline))
+                }
+            }
+        }
+    }
+
+    static func resetDDI() throws {
+        let fn = try symbol("lc_stikjit_reset_ddi", as: ResetFn.self)
+        if let error = ddiDirectory.path.withCString({ consume(fn($0)) }) {
+            throw error
+        }
+    }
+
+    /// Attaches to `pid` and enables JIT. Where TXM is present the call keeps
+    /// the script attached until the guest detaches (or exits), so it can take
+    /// as long as the guest runs.
+    static func enable(pid: Int32, scriptBase64: String?, log: @escaping (String) -> Void) async throws {
+        guard hasPairingFile else {
+            throw "Import a pairing file first: Settings → JIT → Built-in StikJIT → Import Pairing File."
+        }
+        let fn = try symbol("lc_stikjit_enable", as: EnableFn.self)
+        let forceScript = LCUtils.appGroupUserDefault.bool(forKey: "LCBuiltInStikJITForceScript")
+        let box = Unmanaged.passRetained(LogBox(log))
+        defer { box.release() }
+
+        // Keep LiveContainer alive briefly if it is sent to the background
+        // while the debugger is being attached.
+        let bgTask = await MainActor.run {
+            UIApplication.shared.beginBackgroundTask(withName: "Built-in StikJIT")
+        }
+        defer {
+            Task { @MainActor in UIApplication.shared.endBackgroundTask(bgTask) }
+        }
+
+        try await run {
+            pairingFileURL.path.withCString { pairing in
+                ddiDirectory.path.withCString { ddi in
+                    if let scriptBase64, !scriptBase64.isEmpty {
+                        return scriptBase64.withCString { script in
+                            consume(fn(pid, pairing, ddi, script, forceScript, box.toOpaque(), logTrampoline))
+                        }
+                    }
+                    return consume(fn(pid, pairing, ddi, nil, forceScript, box.toOpaque(), logTrampoline))
+                }
+            }
         }
     }
 }

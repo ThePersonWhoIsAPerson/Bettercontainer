@@ -6,6 +6,9 @@ brew install ldid
 # move lc to working folder
 mv "$archive_path.xcarchive/Products/Applications" Payload
 
+# Built-in StikJIT (loaded on demand by LiveContainer, iOS 17.4+)
+bash .github/build_stikjit_bridge.sh Payload/LiveContainer.app
+
 # temporarily move sidestore support framrwork to tmp before zip
 mkdir tmp
 mv Payload/LiveContainer.app/Frameworks/SideStoreSupport.framework ./tmp

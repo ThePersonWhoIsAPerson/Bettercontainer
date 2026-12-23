@@ -8,6 +8,7 @@
 import Foundation
 import SwiftUI
 import UserNotifications
+import UniformTypeIdentifiers
 
 enum JITEnablerType : Int, CaseIterable, Identifiable {
     var id: Int { rawValue }
@@ -18,9 +19,11 @@ enum JITEnablerType : Int, CaseIterable, Identifiable {
     case SideStore = 4
     case StosDebug = 5
     case StosDebugLC = 6
+    case BuiltInStikJIT = 7
     
     var displayName: String {
         switch self {
+        case .BuiltInStikJIT: "Built-in StikJIT (no app switching)"
         case .StikJIT: "StikDebug"
         case .StikJITLC: "StikDebug (Another LiveContainer/Multitask)"
         case .StosDebug: "StosDebug"
@@ -56,7 +59,12 @@ struct LCSettingsView: View {
     
     @AppStorage("LCSideJITServerAddress", store: LCUtils.appGroupUserDefault) var sideJITServerAddress : String = ""
     @AppStorage("LCDeviceUDID", store: LCUtils.appGroupUserDefault) var deviceUDID: String = ""
-    @AppStorage("LCJITEnablerType", store: LCUtils.appGroupUserDefault) var JITEnabler: JITEnablerType = .SideJITServer
+    @AppStorage("LCJITEnablerType", store: LCUtils.appGroupUserDefault) var JITEnabler: JITEnablerType = .BuiltInStikJIT
+    @AppStorage("LCBuiltInStikJITForceScript", store: LCUtils.appGroupUserDefault) var builtInJITForceScript = false
+    @State private var builtInJITPairingImporterShown = false
+    @State private var builtInJITHasPairingFile = LCBuiltInJIT.hasPairingFile
+    @State private var builtInJITStatus = ""
+    @State private var builtInJITPreparing = false
     
     @State var store : Store = .Unknown
     
@@ -183,11 +191,18 @@ struct LCSettingsView: View {
                     } label: {
                         Text("lc.settings.jitEnabler".loc)
                     }
+                    if JITEnabler == .BuiltInStikJIT {
+                        builtInStikJITRows
+                    }
 
                 } header: {
                     Text("JIT")
                 } footer: {
-                    Text("lc.settings.JitDesc".loc)
+                    if JITEnabler == .BuiltInStikJIT {
+                        Text("Built-in StikJIT enables JIT inside LiveContainer without opening StikDebug. Requires iOS 17.4+, Developer Mode, a pairing file and LocalDevVPN connected. JIT apps always open as a LiveProcess, so keep LiveContainer open (multitask window mode is recommended) while using them. Without Wi-Fi: turn on cellular data, connect LocalDevVPN, then turn on Airplane Mode before launching the app.")
+                    } else {
+                        Text("lc.settings.JitDesc".loc)
+                    }
                 }
                 
                 Section {
@@ -378,6 +393,24 @@ struct LCSettingsView: View {
                 }
             }
             .navigationBarTitle("lc.tabView.settings".loc)
+            .fileImporter(isPresented: $builtInJITPairingImporterShown, allowedContentTypes: [.propertyList, .data, .item]) { result in
+                switch result {
+                case .success(let url):
+                    do {
+                        try LCBuiltInJIT.importPairingFile(from: url)
+                        builtInJITHasPairingFile = true
+                        builtInJITStatus = ""
+                        successInfo = "Pairing file imported."
+                        successShow = true
+                    } catch {
+                        errorInfo = "Could not import the pairing file: \(error.localizedDescription)"
+                        errorShow = true
+                    }
+                case .failure(let error):
+                    errorInfo = error.localizedDescription
+                    errorShow = true
+                }
+            }
             .alert("lc.common.error".loc, isPresented: $errorShow){
             } message: {
                 Text(errorInfo)
@@ -712,6 +745,73 @@ struct LCSettingsView: View {
                 onSideStoreCertificateCallback(certificateData: certData, password: password)
                 
             }
+        }
+    }
+}
+
+
+// MARK: - Built-in StikJIT settings rows
+extension LCSettingsView {
+    @ViewBuilder
+    var builtInStikJITRows: some View {
+        Button {
+            builtInJITPairingImporterShown = true
+        } label: {
+            HStack {
+                Text("Import Pairing File")
+                Spacer()
+                Text(builtInJITHasPairingFile ? "Imported" : "Missing")
+                    .foregroundColor(builtInJITHasPairingFile ? .green : .red)
+            }
+        }
+        Button {
+            builtInJITPreparing = true
+            builtInJITStatus = "Starting..."
+            Task {
+                do {
+                    try await LCBuiltInJIT.prepare { message in
+                        Task { @MainActor in builtInJITStatus = message }
+                    }
+                    await MainActor.run { builtInJITStatus = "Ready" }
+                } catch {
+                    await MainActor.run { builtInJITStatus = error.localizedDescription }
+                }
+                await MainActor.run { builtInJITPreparing = false }
+            }
+        } label: {
+            HStack {
+                Text("Prepare JIT")
+                Spacer()
+                if builtInJITPreparing { ProgressView() }
+            }
+        }
+        .disabled(builtInJITPreparing || !builtInJITHasPairingFile)
+        if !builtInJITStatus.isEmpty {
+            Text(builtInJITStatus)
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .textSelection(.enabled)
+        }
+        HStack {
+            Text("TXM/SPTM")
+            Spacer()
+            Text(LCBuiltInJIT.txmStatus).foregroundColor(.secondary)
+        }
+        Toggle(isOn: $builtInJITForceScript) {
+            Text("Force JIT Script")
+        }
+        Button(role: .destructive) {
+            do {
+                try LCBuiltInJIT.resetDDI()
+                builtInJITStatus = ""
+                successInfo = "Developer Disk Image cache cleared. It will download again on next use."
+                successShow = true
+            } catch {
+                errorInfo = error.localizedDescription
+                errorShow = true
+            }
+        } label: {
+            Text("Reset Developer Disk Image")
         }
     }
 }

@@ -1080,6 +1080,24 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     }
     
     func jitLaunch(withPID pid: Int, withScript script: String? = nil, appName: String) async {
+        if LCBuiltInJIT.isSelected {
+            // Attach from LiveContainer itself: no redirect to StikDebug.
+            // Where TXM is present this keeps running while the guest runs,
+            // so don't await it here.
+            Task {
+                do {
+                    try await LCBuiltInJIT.enable(pid: Int32(pid), scriptBase64: script) { message in
+                        NSLog("[Built-in StikJIT] %@", message)
+                    }
+                } catch {
+                    await MainActor.run {
+                        errorInfo = "Built-in StikJIT could not enable JIT for \(appName): \(error.localizedDescription)"
+                        errorShow = true
+                    }
+                }
+            }
+            return
+        }
         await MainActor.run {
             let encodedData = script?.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
                 

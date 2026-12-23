@@ -352,7 +352,9 @@ class LCAppModel: ObservableObject, Hashable {
         jitNeeded = false
 #endif
         if jitNeeded {
-            if multitask, #available(iOS 17.4, *) {
+            // Built-in StikJIT needs the guest in its own process so LiveContainer
+            // can attach to it, so JIT apps always launch as a LiveProcess.
+            if multitask || LCBuiltInJIT.isSelected, #available(iOS 17.4, *) {
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                     LCUtils.launchMultitaskGuestApp(appInfo.displayName()) { pidNumber, error in
                         if let error {
