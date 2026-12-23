@@ -8,15 +8,15 @@ set -euo pipefail
 APP="$1"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-if ! command -v cargo >/dev/null 2>&1; then
-  if [ -x "$HOME/.cargo/bin/cargo" ]; then
-    export PATH="$HOME/.cargo/bin:$PATH"
-  else
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
-    export PATH="$HOME/.cargo/bin:$PATH"
-  fi
+# Use rustup's toolchain (needed to add the iOS target), installing it if missing.
+export PATH="$HOME/.cargo/bin:$PATH"
+if ! command -v rustup >/dev/null 2>&1; then
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
 fi
+rustup toolchain install stable --profile minimal
+rustup default stable
 rustup target add aarch64-apple-ios
+cargo --version
 
 export IPHONEOS_DEPLOYMENT_TARGET=15.0
 export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
