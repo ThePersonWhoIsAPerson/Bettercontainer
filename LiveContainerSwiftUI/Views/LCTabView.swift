@@ -157,19 +157,19 @@ struct LCTabView: View {
         let logName = items.first(where: { $0.name == "log" })?.value
         let pidValue = items.first(where: { $0.name == "pid" })?.value
         guard let pidStr = pidValue, let pid = Int32(pidStr), pid > 0 else {
-            let jitLog = LCJITLog.continueLogNamed(logName ?? "", title: "LiveContainer")
+            let jitLog = LCJITLog.continueLogNamed(logName ?? "", title: "LiveContainer")!
             showJITError(jitLog.finishWithError("The JIT request had no valid process id (\(pidValue ?? "none")).") ?? "")
             return
         }
         let script = items.first(where: { $0.name == "script-data" })?.value
         guard LCBuiltInJIT.isSelected else {
-            let jitLog = LCJITLog.continueLogNamed(logName ?? "", title: "LiveContainer")
+            let jitLog = LCJITLog.continueLogNamed(logName ?? "", title: "LiveContainer")!
             showJITError(jitLog.finishWithError("An app asked for JIT. Select Built-in StikJIT in Settings → JIT so LiveContainer can enable it automatically.") ?? "")
             return
         }
         // "Launch with JIT" may already have attached: nothing to do then.
         if Self.isProcessDebugged(pid) {
-            let jitLog = LCJITLog.continueLogNamed(logName ?? "", title: "LiveContainer")
+            let jitLog = LCJITLog.continueLogNamed(logName ?? "", title: "LiveContainer")!
             jitLog.add("pid \(pid) is already debugged (JIT already on).")
             _ = jitLog.finishWithError(nil)
             return

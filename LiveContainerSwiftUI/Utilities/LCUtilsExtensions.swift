@@ -796,7 +796,7 @@ enum LCBuiltInJIT {
 
     /// Reachability check, `enable`, then mobile data back on if it was turned off.
     static func enableReachable(pid: Int32, scriptBase64: String?, logName: String? = nil, log: @escaping (String) -> Void) async throws {
-        let jitLog = LCJITLog.continueLogNamed(logName ?? "", title: "LiveContainer")
+        let jitLog = LCJITLog.continueLogNamed(logName ?? "", title: "LiveContainer")!
         let logged: (String) -> Void = { message in
             jitLog.add(message)
             log(message)
