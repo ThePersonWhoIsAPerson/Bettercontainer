@@ -367,6 +367,15 @@ struct UnionQuestion: Identifiable {
     let answer: ([String: Any]?) -> Void
 }
 
+/// The engine's question callback (file scope, so it isn't tied to the main actor).
+private let unionQuestionCallback: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>? = { _, request in
+    let text = String(cString: request)
+    let object = (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]) ?? [:]
+    guard let reply = UnionAccount.answer(object),
+          let data = try? JSONSerialization.data(withJSONObject: reply) else { return nil }
+    return strdup(String(decoding: data, as: UTF8.self))
+}
+
 @MainActor
 final class UnionAccount: ObservableObject {
     static let shared = UnionAccount()
@@ -421,17 +430,11 @@ final class UnionAccount: ObservableObject {
 
     private init() {
         guard let set = UnionLibrary.symbol(UnionLibrary.engine, "ue_set_question_callback", as: SetQuestionFn.self) else { return }
-        set({ _, request in
-            let text = String(cString: request)
-            let object = (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]) ?? [:]
-            let reply = UnionAccount.answer(object)
-            guard let reply, let data = try? JSONSerialization.data(withJSONObject: reply) else { return nil }
-            return strdup(String(decoding: data, as: UTF8.self))
-        }, nil)
+        set(unionQuestionCallback, nil)
     }
 
     /// Runs on the engine's thread: answers directly, or asks the user and waits.
-    nonisolated private static func answer(_ request: [String: Any]) -> [String: Any]? {
+    nonisolated static func answer(_ request: [String: Any]) -> [String: Any]? {
         switch request["kind"] as? String {
         case "anisette.headers":
             return UnionOnDeviceAnisette.headers()
