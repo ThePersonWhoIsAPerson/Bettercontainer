@@ -129,7 +129,7 @@ enum UnionDevice {
 
     /// Every app on this iPhone, through the pairing tunnel (like StikDebug).
     /// `type` is "User", "System" or "Internal".
-    static func installedApps() throws -> [(id: String, name: String, debuggable: Bool, type: String)] {
+    static func installedApps() throws -> [(id: String, name: String, debuggable: Bool, type: String, team: String)] {
         try requirePairing()
         guard let fn = UnionLibrary.symbol(UnionLibrary.device, "union_device_apps", as: InfoFn.self) else {
             throw UnionError("This build of Union is missing its device component.")
@@ -142,7 +142,7 @@ enum UnionDevice {
         }
         return list.compactMap { item in
             guard let id = item["id"] as? String else { return nil }
-            return (id, item["name"] as? String ?? id, item["debuggable"] as? Bool ?? false, item["type"] as? String ?? "")
+            return (id, item["name"] as? String ?? id, item["debuggable"] as? Bool ?? false, item["type"] as? String ?? "", item["team"] as? String ?? "")
         }
     }
 
@@ -720,6 +720,20 @@ final class UnionAccount: ObservableObject {
         return UnionKeychain.load() != nil ? [.server] : []
     }
 
+    /// The team of the signed-in account (apps it signed carry this team ID).
+    nonisolated static let teamIDKey = "UnionTeamID"
+    nonisolated static var teamID: String? {
+        let value = UserDefaults.standard.string(forKey: teamIDKey) ?? ""
+        if !value.isEmpty { return value }
+        // Not signed in since 1.0.10: Union itself is signed by your account.
+        guard let data = try? Data(contentsOf: Bundle.main.bundleURL.appendingPathComponent("embedded.mobileprovision")),
+              let start = data.range(of: Data("<?xml".utf8)),
+              let end = data.range(of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex),
+              let plist = try? PropertyListSerialization.propertyList(from: data.subdata(in: start.lowerBound..<end.upperBound), format: nil) as? [String: Any],
+              let team = (plist["TeamIdentifier"] as? [String])?.first, !team.isEmpty else { return nil }
+        return team
+    }
+
     func isSignedIn(with mode: UnionAnisetteMode) -> Bool {
         signedInModes.contains(mode) && UnionKeychain.load() != nil
     }
@@ -914,6 +928,9 @@ final class UnionAccount: ObservableObject {
         }
         UnionLog.add("Signed in, team \(result["teamID"] as? String ?? "?")")
         UnionKeychain.save(email: email, password: password)
+        if let teamID = result["teamID"] as? String, !teamID.isEmpty {
+            UserDefaults.standard.set(teamID, forKey: UnionAccount.teamIDKey)
+        }
         signedInModes.insert(mode)
         sessionMode = mode
         state = .signedIn(email: email, name: result["name"] as? String ?? "", team: result["teamName"] as? String ?? (result["teamID"] as? String ?? ""))

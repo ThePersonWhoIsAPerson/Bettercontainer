@@ -292,7 +292,14 @@ public func union_device_apps(_ pairingPath: UnsafePointer<CChar>, _ host: Unsaf
                 let name = [info["CFBundleDisplayName"], info["CFBundleName"]]
                     .compactMap { $0 as? String }.first { !$0.isEmpty } ?? id
                 let entitlements = info["Entitlements"] as? [String: Any]
-                apps.append(["id": id, "name": name, "type": type,
+                // The signing team, like SideStore checks: the team-identifier
+                // entitlement, or the prefix of application-identifier.
+                var team = entitlements?["com.apple.developer.team-identifier"] as? String ?? ""
+                if team.isEmpty, let appID = entitlements?["application-identifier"] as? String,
+                   let dot = appID.firstIndex(of: ".") {
+                    team = String(appID[..<dot])
+                }
+                apps.append(["id": id, "name": name, "type": type, "team": team,
                              "debuggable": entitlements?["get-task-allow"] as? Bool ?? false])
             }
         }

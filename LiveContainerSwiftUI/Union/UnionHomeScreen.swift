@@ -40,6 +40,8 @@ struct UnionInstalledApp: Hashable, Identifiable {
     let bundleID: String
     let name: String
     let debuggable: Bool
+    /// Team ID of the certificate it is signed with ("" if unknown).
+    var team: String = ""
 }
 
 enum UnionWorkspace {
@@ -76,13 +78,18 @@ enum UnionWorkspace {
                 do {
                     return try UnionDevice.installedApps()
                         .filter { $0.type == "User" }
-                        .map { UnionInstalledApp(bundleID: $0.id, name: $0.name, debuggable: $0.debuggable) }
+                        .map { UnionInstalledApp(bundleID: $0.id, name: $0.name, debuggable: $0.debuggable, team: $0.team) }
                 } catch {
                     UnionLog.add("App list from this iPhone failed: \(error.localizedDescription)")
                     return []
                 }
             }.value
-            for app in device { byID[app.bundleID] = app }
+            for app in device {
+                // Keep a team ID found by either method.
+                var merged = app
+                if merged.team.isEmpty, let local = byID[app.bundleID] { merged.team = local.team }
+                byID[app.bundleID] = merged
+            }
         }
         return byID.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
@@ -112,7 +119,11 @@ enum UnionWorkspace {
                   let id = get(proxy, "bundleIdentifier") as? String else { return nil }
             let name = (get(proxy, "localizedName") as? String) ?? id
             let entitlements = get(proxy, "entitlements") as? [String: Any]
-            return UnionInstalledApp(bundleID: id, name: name, debuggable: entitlements?["get-task-allow"] as? Bool ?? false)
+            var team = entitlements?["com.apple.developer.team-identifier"] as? String ?? ""
+            if team.isEmpty, let appID = entitlements?["application-identifier"] as? String, let dot = appID.firstIndex(of: ".") {
+                team = String(appID[..<dot])
+            }
+            return UnionInstalledApp(bundleID: id, name: name, debuggable: entitlements?["get-task-allow"] as? Bool ?? false, team: team)
         }
         .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
@@ -411,13 +422,16 @@ struct UnionHomeScreenSection: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var otherApps: [UnionInstalledApp] = []
 
-    /// Every other app on this iPhone (not signed by Union, and not Union itself).
+    /// Other apps signed with your Apple Account (by any tool), found the way
+    /// SideStore does it: the app's signing team matches your account's team.
     private var filteredOthers: [UnionInstalledApp] {
         let own = Set(store.apps.map(\.bundleID))
         let me = Bundle.main.bundleIdentifier ?? ""
+        let team = UnionAccount.teamID
         let trimmed = query.trimmingCharacters(in: .whitespaces)
         return otherApps.filter { app in
-            !own.contains(app.bundleID) && app.bundleID != me
+            let mine = team.map { app.team == $0 || app.bundleID.hasSuffix("." + $0) } ?? false
+            return mine && !own.contains(app.bundleID) && app.bundleID != me
                 && (trimmed.isEmpty || app.name.localizedCaseInsensitiveContains(trimmed)
                     || app.bundleID.localizedCaseInsensitiveContains(trimmed))
         }
@@ -513,7 +527,8 @@ struct UnionHomeScreenSection: View {
     private var subtitle: String {
         let total = store.apps.count + filteredOthers.count
         let all = total == 1 ? "1 app" : "\(total) apps"
-        return store.apps.isEmpty ? all : "\(all) · \(store.apps.count) kept signed by Union"
+        guard UnionAccount.teamID != nil else { return "Sign in to see the apps signed with your account" }
+        return store.apps.isEmpty ? "\(all) signed with your account" : "\(all) signed with your account · \(store.apps.count) refreshed by Union"
     }
 
     private var emptyCard: some View {
@@ -522,7 +537,7 @@ struct UnionHomeScreenSection: View {
                 .font(.system(size: 26))
                 .foregroundColor(.secondary)
                 .frame(width: 44)
-            Text("Apps on this iPhone show up here. Apps you get from Browse are kept signed by Union.")
+            Text("Apps signed with your Apple Account show up here, whichever app installed them. Apps you get from Browse are kept signed by Union.")
                 .font(.footnote)
                 .foregroundColor(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
