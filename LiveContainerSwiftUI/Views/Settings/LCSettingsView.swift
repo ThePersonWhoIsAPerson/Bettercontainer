@@ -289,6 +289,14 @@ struct LCSettingsView: View {
                 }
 
                 Section {
+                    NavigationLink {
+                        LCAppPermissionsView()
+                    } label: {
+                        Text("App Permissions")
+                    }
+                }
+
+                Section {
                     if sharedModel.multiLCStatus != 2 {
                         NavigationLink {
                             LCStorageManagementView()
