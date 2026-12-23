@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import CryptoKit
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -338,6 +339,11 @@ extension AnisetteClient {
         return (data, resp)
     }
 
+    /// Union: provisioning requests carry exactly the headers isideload's
+    /// anisette-v3 client sends (which Apple accepts from this iPhone), instead
+    /// of AnisetteKit's defaults (fixed MD-LU "000…001", routing 17106176,
+    /// serial "0", locale, time zone), which Apple answered with HTTP 401 at
+    /// midFinishProvisioning.
     private func createRequest(
         url: URL,
         identifier: UUID,
@@ -347,22 +353,19 @@ extension AnisetteClient {
     ) -> URLRequest {
         var req = URLRequest(url: url)
         req.httpMethod = httpMethod
-
-        let headers = AnisetteRequestHeaders.defaultHeaders
-            .applyingOverrides(customHeaders)
-            .with {
-                if $0.deviceID == nil { $0.deviceID = identifier.uuidString.uppercased() }
-                if let routingInfo { $0.routingInfo = routingInfo }
-                if $0.date == nil && $0.clientTime == nil { $0.date = Date() }
-                if customHeaders?.clientInfo == nil { $0.clientInfo = self.clientInfo }
-                if customHeaders?.userAgent == nil { $0.userAgent = self.userAgent }
-            }
-
-        let dict = AnisetteHeadersDTO.toDictionary(from: headers)
-        for (k, v) in dict {
-            req.setValue(v, forHTTPHeaderField: k)
-        }
-
+        let localUserID = customHeaders?.localUserID
+            ?? SHA256.hash(data: Data(identifier.uuidBytes)).map { String(format: "%02x", $0) }.joined()
+        let fields: [(String, String)] = [
+            ("Content-Type", AnisetteConstants.Headers.contentTypePlist),
+            ("Accept", AnisetteConstants.Headers.contentTypePlist),
+            ("X-Mme-Client-Info", customHeaders?.clientInfo ?? self.clientInfo),
+            ("User-Agent", customHeaders?.userAgent ?? self.userAgent),
+            ("X-Xcode-Version", "27.0 (27A5218g)"),
+            ("X-Apple-App-Info", "com.apple.gs.xcode.auth"),
+            ("X-Apple-I-MD-LU", localUserID),
+            ("X-Mme-Device-Id", customHeaders?.deviceID ?? identifier.uuidString.lowercased()),
+        ]
+        for (k, v) in fields { req.setValue(v, forHTTPHeaderField: k) }
         return req
     }
 

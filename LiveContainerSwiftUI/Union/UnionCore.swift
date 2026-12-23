@@ -569,8 +569,8 @@ enum UnionAnisetteConfig {
     }
     /// On-device uses AnisetteKit's own Mac identity, like SideStore, unless
     /// Client Config was changed by hand.
-    static let onDeviceDefaultClientInfo = "<MacBookPro18,3> <macOS;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
-    static let onDeviceDefaultUserAgent = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)"
+    static let onDeviceDefaultClientInfo = defaultClientInfo
+    static let onDeviceDefaultUserAgent = defaultUserAgent
     static var onDeviceClientInfo: String {
         clientInfo == defaultClientInfo ? onDeviceDefaultClientInfo : clientInfo
     }

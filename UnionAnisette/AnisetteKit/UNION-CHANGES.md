@@ -8,3 +8,6 @@ at db8b41022697b6c19be8a5f01a1ce834145a2a26. Union's changes:
 - reset_emulator_uc / anisetteKitResetEmulator(): drop the Unicorn VM after a
   failed provisioning (and on Union's reset), since cancelling the session
   alone still left -45063.
+- AnisetteClient.createRequest: provisioning requests send isideload's
+  anisette-v3 header set (MD-LU = sha256(identifier), lowercase device ID,
+  Xcode/App-Info headers, no routing/serial/locale/time zone).

@@ -1,18 +1,20 @@
 //
 //  UnionAnisette.swift
 //
-//  On-device anisette for Union, built on AnisetteKit, set up the way
-//  SideStore uses it: AnisetteKit's own Mac identity (macOS 26.6) and its
-//  uppercase device ID, unless Client Config sets another identity.
-//  (Union 1.0.4-1.0.8 sent an old macOS 10.12 identity; Apple answered the
-//  last provisioning step with HTTP 401.)
+//  On-device anisette for Union, built on AnisetteKit. Its requests to Apple
+//  match Union's server mode, which Apple accepts from this iPhone: the old
+//  Mac identity, MD-LU = sha256(identifier), lowercase device ID (see
+//  AnisetteKit/UNION-CHANGES.md). With AnisetteKit's own headers Apple
+//  answered every provisioning with HTTP 401, as it did for SideStore.
 //
 
 import AnisetteKit
+import CryptoKit
 import Foundation
 
-private let kitClientInfo = "<MacBookPro18,3> <macOS;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
-private let kitUserAgent = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)"
+// The identity Union's server mode uses, which Apple accepts for provisioning.
+private let kitClientInfo = "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+private let kitUserAgent = "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"
 nonisolated(unsafe) private var clientInfo = kitClientInfo
 nonisolated(unsafe) private var userAgent = kitUserAgent
 
@@ -57,6 +59,10 @@ public func union_anisette_headers(_ provisioningDir: UnsafePointer<CChar>,
                                             userAgent: userAgent,
                                             libraryDirectoryResolver: { libraries })
             var headers = AnisetteRequestHeaders()
+            // Same device and local-user IDs as the provisioning requests.
+            headers.deviceID = uuid.uuidString.lowercased()
+            headers.localUserID = SHA256.hash(data: withUnsafeBytes(of: uuid.uuid) { Data($0) })
+                .map { String(format: "%02x", $0) }.joined()
             headers.clientInfo = clientInfo
             headers.userAgent = userAgent
             let (result, _) = try await client.getAnisetteData(identifier: uuid, storage: .disk, headers: headers)
