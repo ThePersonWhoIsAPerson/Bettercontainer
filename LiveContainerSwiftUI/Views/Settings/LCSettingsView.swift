@@ -65,8 +65,9 @@ struct LCSettingsView: View {
     @State private var builtInJITHasPairingFile = LCBuiltInJIT.hasPairingFile
     @State private var builtInJITStatus = ""
     @State private var builtInJITPreparing = false
-    @AppStorage("LCCellularJITShortcutEnabled", store: LCUtils.appGroupUserDefault) var cellularJITShortcutEnabled = false
-    @AppStorage("LCCellularJITShortcutName", store: LCUtils.appGroupUserDefault) var cellularJITShortcutName = LCBuiltInJIT.defaultCellularShortcutName
+    @AppStorage("LCCellularJITShortcutEnabled", store: LCUtils.appGroupUserDefault) var cellularJITShortcutEnabled = true
+    @AppStorage("LCCellularJITOffShortcutName", store: LCUtils.appGroupUserDefault) var cellularJITOffShortcutName = LCBuiltInJIT.defaultCellularOffShortcutName
+    @AppStorage("LCCellularJITOnShortcutName", store: LCUtils.appGroupUserDefault) var cellularJITOnShortcutName = LCBuiltInJIT.defaultCellularOnShortcutName
     @State private var cellularJITHelpShown = false
     
     @State var store : Store = .Unknown
@@ -804,36 +805,35 @@ extension LCSettingsView {
             Text("Force JIT Script")
         }
         Toggle(isOn: $cellularJITShortcutEnabled) {
-            Text("Cellular: run Airplane Mode shortcut (optional)")
+            Text("Cellular: use SideStore's data shortcuts")
         }
         if cellularJITShortcutEnabled {
             HStack {
-                Text("Shortcut name")
+                Text("Data off shortcut")
                 Spacer()
-                TextField(LCBuiltInJIT.defaultCellularShortcutName, text: $cellularJITShortcutName)
+                TextField(LCBuiltInJIT.defaultCellularOffShortcutName, text: $cellularJITOffShortcutName)
                     .multilineTextAlignment(.trailing)
                     .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+            }
+            HStack {
+                Text("Data on shortcut")
+                Spacer()
+                TextField(LCBuiltInJIT.defaultCellularOnShortcutName, text: $cellularJITOnShortcutName)
+                    .multilineTextAlignment(.trailing)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
             }
             Button {
                 cellularJITHelpShown = true
             } label: {
-                Text("How to create the shortcut")
+                Text("About cellular JIT")
             }
-            .alert("Cellular JIT shortcut", isPresented: $cellularJITHelpShown) {
-                Button("Open Shortcuts") {
-                    if let url = URL(string: "shortcuts://create-shortcut") { UIApplication.shared.open(url) }
-                }
+            .alert("Cellular JIT", isPresented: $cellularJITHelpShown) {
                 Button("lc.common.ok".loc, role: .cancel) { }
             } message: {
                 Text("""
-                In the Shortcuts app, create a shortcut named "\(cellularJITShortcutName)" with these actions:
-
-                1. Set Airplane Mode: On
-                2. Wait 3 seconds
-                3. Set Airplane Mode: Off
-                4. Wait 5 seconds
-
-                When you launch a JIT app without Wi-Fi, LiveContainer runs it and comes back automatically. You end up back on cellular; the connection drops for about 8 seconds while it runs. Keep LocalDevVPN connected.
+                Without Wi-Fi, LiveContainer runs "\(cellularJITOffShortcutName)", attaches JIT, then runs "\(cellularJITOnShortcutName)". These are the same shortcuts SideStore's Cellular Refresh uses, so if that works, this does too. Mobile data is off for a few seconds. Keep LocalDevVPN connected.
                 """)
             }
         }

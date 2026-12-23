@@ -96,6 +96,7 @@ struct LCTabView: View {
         }
         .task {
             closeDuplicatedWindow()
+            applyBuiltInJITLaunchDefaults()
             checkLastLaunchError()
             checkTeamId()
             checkAndSaveBundleId()
@@ -168,10 +169,7 @@ struct LCTabView: View {
         }
         Task {
             do {
-                try await LCBuiltInJIT.ensureDeviceReachable { message in
-                    NSLog("[Built-in StikJIT] %@", message)
-                }
-                try await LCBuiltInJIT.enable(pid: pid, scriptBase64: script) { message in
+                try await LCBuiltInJIT.enableReachable(pid: pid, scriptBase64: script) { message in
                     NSLog("[Built-in StikJIT] %@", message)
                 }
             } catch {
@@ -190,6 +188,19 @@ struct LCTabView: View {
         var flags: UInt32 = 0
         guard csops(pid, 0 /* CS_OPS_STATUS */, &flags, MemoryLayout<UInt32>.size) == 0 else { return false }
         return flags & 0x10000000 /* CS_DEBUGGED */ != 0
+    }
+
+    /// Once: with Built-in StikJIT, open every app as its own process, full
+    /// screen, so an app's "enable JIT" request can be answered without a
+    /// restart. Each setting can still be changed in Settings → Multitask.
+    func applyBuiltInJITLaunchDefaults() {
+        let key = "LCBuiltInJITLaunchDefaultsApplied"
+        guard LCBuiltInJIT.isSelected, !UserDefaults.standard.bool(forKey: key) else { return }
+        UserDefaults.standard.set(true, forKey: "LCLaunchInMultitaskMode")
+        UserDefaults.standard.set(true, forKey: "LCLaunchMultitaskMaximized")
+        LCUtils.appGroupUserDefault.set(true, forKey: "LCMaxOneAppOnStage")
+        LCUtils.appGroupUserDefault.set(true, forKey: "LCHideCollapsedDock")
+        UserDefaults.standard.set(true, forKey: key)
     }
 
     func closeDuplicatedWindow() {

@@ -671,20 +671,23 @@ enum LCBuiltInJIT {
 
     // MARK: Cellular (no Wi-Fi) support
     //
-    // iOS (26.4+) lockdownd refuses tunnel connections whose source is not on the
-    // Wi-Fi subnet, so on cellular the device can't reach its own debug services.
-    // StikDebug/SideStore document a workaround: with LocalDevVPN connected,
-    // toggle Airplane Mode. Apps can't toggle it, but Shortcuts can, so we run a
-    // user-made shortcut and come back automatically via x-callback-url.
+    // On cellular the device can't reach its own debug services through
+    // LocalDevVPN while mobile data is on. SideStore's Cellular Refresh works
+    // around this with two shortcuts the user already has: "TurnOffData" and
+    // "TurnOnData". We use the same ones: data off, attach, data back on. Each
+    // shortcut returns to LiveContainer automatically via x-callback-url.
 
-    static let defaultCellularShortcutName = "LiveContainer JIT"
+    static let defaultCellularOffShortcutName = "TurnOffData"
+    static let defaultCellularOnShortcutName = "TurnOnData"
     static var cellularShortcutEnabled: Bool {
-        LCUtils.appGroupUserDefault.object(forKey: "LCCellularJITShortcutEnabled") as? Bool ?? false
+        LCUtils.appGroupUserDefault.object(forKey: "LCCellularJITShortcutEnabled") as? Bool ?? true
     }
-    static var cellularShortcutName: String {
-        let name = LCUtils.appGroupUserDefault.string(forKey: "LCCellularJITShortcutName") ?? ""
-        return name.trimmingCharacters(in: .whitespaces).isEmpty ? defaultCellularShortcutName : name
+    private static func shortcutName(_ key: String, _ fallback: String) -> String {
+        let name = LCUtils.appGroupUserDefault.string(forKey: key) ?? ""
+        return name.trimmingCharacters(in: .whitespaces).isEmpty ? fallback : name
     }
+    static var cellularOffShortcutName: String { shortcutName("LCCellularJITOffShortcutName", defaultCellularOffShortcutName) }
+    static var cellularOnShortcutName: String { shortcutName("LCCellularJITOnShortcutName", defaultCellularOnShortcutName) }
 
     /// True when a Wi-Fi interface is up (LocalDevVPN's utun doesn't count).
     static func isOnWiFi() async -> Bool {
@@ -724,22 +727,23 @@ enum LCBuiltInJIT {
         }
     }
 
-    /// Runs the Airplane Mode shortcut and waits until LiveContainer is back in front.
+    /// Runs a shortcut and waits until LiveContainer is back in front.
     @MainActor
-    private static func runCellularShortcut() async -> Bool {
+    private static func runShortcut(named name: String) async -> Bool {
         var components = URLComponents()
         components.scheme = "shortcuts"
         components.host = "x-callback-url"
         components.path = "/run-shortcut"
+        let back = "\(UserDefaults.lcAppUrlScheme() ?? "livecontainer")://cellular-jit-done"
         components.queryItems = [
-            URLQueryItem(name: "name", value: cellularShortcutName),
-            URLQueryItem(name: "x-success", value: "livecontainer://cellular-jit-done"),
-            URLQueryItem(name: "x-error", value: "livecontainer://cellular-jit-done"),
-            URLQueryItem(name: "x-cancel", value: "livecontainer://cellular-jit-done"),
+            URLQueryItem(name: "name", value: name),
+            URLQueryItem(name: "x-success", value: back),
+            URLQueryItem(name: "x-error", value: back),
+            URLQueryItem(name: "x-cancel", value: back),
         ]
         guard let url = components.url, await UIApplication.shared.open(url) else { return false }
 
-        // Wait for: leave LiveContainer, then come back (or give up after 90 s).
+        // Wait for: leave LiveContainer, then come back (or give up after 30 s).
         return await withTaskGroup(of: Bool.self) { group in
             group.addTask { @MainActor in
                 if UIApplication.shared.applicationState == .active {
@@ -749,7 +753,7 @@ enum LCBuiltInJIT {
                 return true
             }
             group.addTask {
-                try? await Task.sleep(nanoseconds: 90 * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: 30 * 1_000_000_000)
                 return false
             }
             let result = await group.next() ?? false
@@ -758,30 +762,48 @@ enum LCBuiltInJIT {
         }
     }
 
-    /// Call before launching a JIT app. On Wi-Fi this is a quick check; on
-    /// cellular it runs the Airplane Mode shortcut if the device can't reach itself.
-    static func ensureDeviceReachable(log: @escaping (String) -> Void) async throws {
-        if await isDeviceReachable() { return }
-        let onWiFi = await isOnWiFi()
-        if onWiFi {
+    /// Makes the device reachable through LocalDevVPN. On Wi-Fi this is a
+    /// quick check. On cellular it runs the data-off shortcut and returns true,
+    /// meaning the caller must call `restoreCellular` when done.
+    static func ensureDeviceReachable(log: @escaping (String) -> Void) async throws -> Bool {
+        if await isDeviceReachable(timeout: 1) { return false }
+        if await isOnWiFi() {
             throw "Can't reach this device through LocalDevVPN. Make sure LocalDevVPN is connected, then try again."
         }
         guard cellularShortcutEnabled else {
-            throw "JIT needs Wi-Fi: iOS blocks the debug connection while you're on cellular. Connect to any Wi-Fi network (it doesn't need internet) with LocalDevVPN on, then try again. Optionally, enable \"Cellular: run Airplane Mode shortcut\" in Settings → JIT."
+            throw "JIT on cellular needs mobile data turned off briefly. Turn on \"Cellular: use SideStore's data shortcuts\" in Settings → JIT, or connect to Wi-Fi."
         }
-        log("No Wi-Fi: running the \"\(cellularShortcutName)\" shortcut to toggle Airplane Mode...")
-        guard await runCellularShortcut() else {
-            throw "Couldn't run the \"\(cellularShortcutName)\" shortcut. Create it in the Shortcuts app (Settings → JIT shows how), or rename it in Settings."
+        log("No Wi-Fi: running \"\(cellularOffShortcutName)\"...")
+        guard await runShortcut(named: cellularOffShortcutName) else {
+            throw "Couldn't run the \"\(cellularOffShortcutName)\" shortcut. It's the same one SideStore's Cellular Refresh uses; check it exists in the Shortcuts app."
         }
-        // Give the network a moment to settle after Airplane Mode changes.
-        for _ in 0..<15 {
-            if await isDeviceReachable() {
-                log("Device reachable over cellular.")
-                return
+        // Poll quickly so we attach as soon as the route is up.
+        for _ in 0..<40 {
+            if await isDeviceReachable(timeout: 0.5) {
+                log("Device reachable with data off.")
+                return true
             }
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            try? await Task.sleep(nanoseconds: 200_000_000)
         }
-        throw "Airplane Mode was toggled and cellular is back, but the device still isn't reachable through LocalDevVPN. Check that LocalDevVPN reconnected after the toggle, then try again."
+        await restoreCellular(log: log)
+        throw "Mobile data was turned off, but the device still isn't reachable through LocalDevVPN. Check LocalDevVPN is connected, then try again."
+    }
+
+    static func restoreCellular(log: @escaping (String) -> Void) async {
+        log("Turning mobile data back on with \"\(cellularOnShortcutName)\"...")
+        _ = await runShortcut(named: cellularOnShortcutName)
+    }
+
+    /// Reachability check, `enable`, then mobile data back on if it was turned off.
+    static func enableReachable(pid: Int32, scriptBase64: String?, log: @escaping (String) -> Void) async throws {
+        let turnedDataOff = try await ensureDeviceReachable(log: log)
+        do {
+            try await enable(pid: pid, scriptBase64: scriptBase64, log: log)
+        } catch {
+            if turnedDataOff { await restoreCellular(log: log) }
+            throw error
+        }
+        if turnedDataOff { await restoreCellular(log: log) }
     }
 
     /// Attaches to `pid` and enables JIT. Where TXM is present the call keeps

@@ -1086,7 +1086,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             // so don't await it here.
             Task {
                 do {
-                    try await LCBuiltInJIT.enable(pid: Int32(pid), scriptBase64: script) { message in
+                    try await LCBuiltInJIT.enableReachable(pid: Int32(pid), scriptBase64: script) { message in
                         NSLog("[Built-in StikJIT] %@", message)
                     }
                 } catch {

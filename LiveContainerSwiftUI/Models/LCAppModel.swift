@@ -355,12 +355,8 @@ class LCAppModel: ObservableObject, Hashable {
             // Built-in StikJIT needs the guest in its own process so LiveContainer
             // can attach to it, so JIT apps always launch as a LiveProcess.
             if multitask || LCBuiltInJIT.isSelected, #available(iOS 17.4, *) {
-                if LCBuiltInJIT.isSelected {
-                    // On cellular this toggles Airplane Mode through a shortcut first.
-                    try await LCBuiltInJIT.ensureDeviceReachable { message in
-                        NSLog("[Built-in StikJIT] %@", message)
-                    }
-                }
+                // Built-in StikJIT checks reachability (and on cellular turns
+                // mobile data off and back on) when it attaches.
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                     LCUtils.launchMultitaskGuestApp(appInfo.displayName()) { pidNumber, error in
                         if let error {
