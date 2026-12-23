@@ -59,6 +59,7 @@ final class SideStoreAppsModel: ObservableObject {
                 .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
             await MainActor.run {
                 if loaded != self.apps { self.apps = loaded }
+                UnionAutoRefreshManager.shared.refreshIfNeeded(apps: loaded)
             }
         }
     }
@@ -145,6 +146,7 @@ final class SideStoreAppsModel: ObservableObject {
 /// The divider and list of SideStore apps shown under the LiveContainer apps.
 struct LCSideStoreAppsSection: View {
     @ObservedObject var model = SideStoreAppsModel.shared
+    @ObservedObject var refresher = UnionAutoRefreshManager.shared
     let query: String
     let openSideStore: () -> Void
     @Environment(\.scenePhase) private var scenePhase
@@ -191,12 +193,31 @@ struct LCSideStoreAppsSection: View {
                 Text("Installed with SideStore")
                     .font(.system(.title3).bold())
                 Spacer()
+                if refresher.isRefreshing {
+                    ProgressView()
+                        .padding(.trailing, 6)
+                } else {
+                    Button {
+                        refresher.refreshAll()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .accessibilityLabel("Refresh All Apps")
+                    .padding(.trailing, 6)
+                }
                 Button {
                     openSideStore()
                 } label: {
                     Label("SideStore", systemImage: "arrow.up.forward.app")
                         .font(.system(size: 14, weight: .semibold))
                 }
+            }
+            if refresher.isRefreshing || refresher.lastMessage != nil {
+                Text(refresher.isRefreshing ? "Refreshing apps in the background…" : (refresher.lastMessage ?? ""))
+                    .font(.footnote)
+                    .foregroundColor(refresher.lastMessage?.hasPrefix("Refresh failed") == true ? .orange : .secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(.top, 8)

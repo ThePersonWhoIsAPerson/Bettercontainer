@@ -197,3 +197,21 @@ class RefreshHandler: NSObject, RefreshServer {
     }
     
 }
+
+/// Union: lets the main app start a "Refresh All Apps" without Shortcuts.
+/// Looked up with NSClassFromString("SideStoreSupport.UnionAutoRefresh").
+@objc(UnionAutoRefresh)
+public final class UnionAutoRefresh: NSObject {
+    @objc public static func refreshAll(completion: @escaping (String?) -> Void) {
+        Task { @MainActor in
+            do {
+                let progress = Progress(totalUnitCount: 100)
+                RefreshHandler.shared.progress = progress
+                try await RefreshHandler.shared.startRefresh(identifier: "RefreshAllIntent", mangledName: "9SideStore20RefreshAllAppsIntentV")
+                completion(nil)
+            } catch {
+                completion(error.localizedDescription)
+            }
+        }
+    }
+}

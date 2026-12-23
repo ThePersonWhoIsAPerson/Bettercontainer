@@ -71,6 +71,8 @@ struct LCSettingsView: View {
     @AppStorage("LCCellularJITOnShortcutName", store: LCUtils.appGroupUserDefault) var cellularJITOnShortcutName = LCBuiltInJIT.defaultCellularOnShortcutName
     @State private var cellularJITHelpShown = false
     @State private var pairingSheetShown = false
+    @AppStorage(UnionAutoRefreshManager.enabledKey) var autoRefreshEnabled = true
+    @AppStorage(UnionAutoRefreshManager.daysKey) var autoRefreshDays = 2
     
     @State var store : Store = .Unknown
     
@@ -364,6 +366,20 @@ struct LCSettingsView: View {
                     Text("Apple Account")
                 } footer: {
                     Text("Sign in, install and refresh Home Screen apps in SideStore. Union reads the certificate from SideStore so both sign with the same one.")
+                }
+                Section {
+                    Toggle(isOn: $autoRefreshEnabled) {
+                        Text("Refresh Apps Automatically")
+                    }
+                    if autoRefreshEnabled {
+                        Stepper(value: $autoRefreshDays, in: 1...6) {
+                            Text(autoRefreshDays == 1 ? "When 1 day is left" : "When \(autoRefreshDays) days are left")
+                        }
+                    }
+                } header: {
+                    Text("Automatic Refresh")
+                } footer: {
+                    Text("When you open Union and a Home Screen app is about to expire, Union refreshes all your apps in the background. For refreshes while Union is closed, add the Refresh All Apps action to a daily automation in the Shortcuts app.")
                 }
                 if sharedModel.multiLCStatus != 2 {
                     Section{
