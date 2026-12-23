@@ -437,8 +437,15 @@ pub extern "C" fn ue_login(
             };
             match builder.login(&password, two_factor).await {
                 Ok(account) => break account,
-                Err(report) if attempt < max_attempts && format!("{report}").contains("-29004") => {
-                    log_line(format!("attempt {attempt}: Apple rejected this anisette identity (-29004); making a new one"));
+                Err(report) if attempt < max_attempts && {
+                    // -29004: Apple rejected the identity. On-device only: -45063
+                    // (an earlier set-up is still pending) and HTTP 401 at Apple's
+                    // provisioning also need a fresh identity.
+                    let text = format!("{report}");
+                    text.contains("-29004")
+                        || (identity_dir.is_none() && (text.contains("-45063") || text.contains("HTTP error (401)")))
+                } => {
+                    log_line(format!("attempt {attempt}: this anisette identity failed; making a new one"));
                     match &identity_dir {
                         Some(dir) => { let _ = std::fs::remove_dir_all(dir); }
                         None => {

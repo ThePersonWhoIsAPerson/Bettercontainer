@@ -95,7 +95,7 @@ struct UnionAccountSection: View {
                 Text("Anisette")
             } footer: {
                 Text(account.anisetteMode == .server
-                     ? "Apple needs anisette data to sign in. If Apple rejects one built-in server, Union tries the next by itself. litnis.xyz (yours) is currently rejected by Apple, so it is tried last."
+                     ? "Apple needs anisette data to sign in. Apple rejects about half of new anisette identities (-29004); Union then makes a new one and tries again by itself, and moves on to the next built-in server if needed."
                      : "On-device anisette makes it on this iPhone with Apple's ADI libraries (downloaded once, about 3.5 MB). It needs this iPhone online once to set up with Apple. If Apple rejects it, switch back to Anisette Server.")
             }
 
