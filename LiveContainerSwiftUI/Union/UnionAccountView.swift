@@ -17,6 +17,8 @@ struct UnionAccountSection: View {
     @State private var error: String?
     @AppStorage(UnionHomeScreen.autoRefreshKey) private var autoRefresh = true
     @AppStorage(UnionHomeScreen.autoRefreshDaysKey) private var autoRefreshDays = 2
+    @AppStorage(UnionHomeScreen.refreshOnCellularKey) private var refreshOnCellular = true
+    @AppStorage(UnionHomeScreen.refreshIntervalKey) private var refreshHours = 4
 
     var body: some View {
         Group {
@@ -84,12 +86,17 @@ struct UnionAccountSection: View {
                 } else if !UnionOnDeviceAnisette.isAvailable {
                     Text("On-device anisette isn't included in this build.").font(.footnote).foregroundColor(.orange)
                 }
+                NavigationLink {
+                    UnionClientConfigView()
+                } label: {
+                    Label("Client Config", systemImage: "slider.horizontal.3")
+                }
             } header: {
                 Text("Anisette")
             } footer: {
                 Text(account.anisetteMode == .server
                      ? "Apple needs anisette data to sign in. If Apple rejects one built-in server, Union tries the next by itself. litnis.xyz (yours) is currently rejected by Apple, so it is tried last."
-                     : "On-device anisette makes it on this iPhone with Apple's own libraries (downloaded once from Apple, about 2 MB). It needs this iPhone online once to set up with Apple. If Apple rejects it, switch back to Anisette Server.")
+                     : "On-device anisette makes it on this iPhone with Apple's ADI libraries (downloaded once, about 3.5 MB). It needs this iPhone online once to set up with Apple. If Apple rejects it, switch back to Anisette Server.")
             }
 
             Section {
@@ -107,6 +114,10 @@ struct UnionAccountSection: View {
                 if autoRefresh {
                     Stepper(value: $autoRefreshDays, in: 1...6) {
                         Text(autoRefreshDays == 1 ? "When 1 day is left" : "When \(autoRefreshDays) days are left")
+                    }
+                    Toggle("Refresh on Mobile Data", isOn: $refreshOnCellular)
+                    Stepper(value: Binding(get: { refreshHours == 0 ? 4 : refreshHours }, set: { refreshHours = $0 }), in: 1...24) {
+                        Text("Check at most every \(refreshHours == 0 ? 4 : refreshHours) h")
                     }
                 }
             } header: {

@@ -357,11 +357,16 @@ enum UnionOnDeviceAnisette {
         var request = URLRequest(url: pinnedLibrariesURL)
         request.timeoutInterval = 60
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        URLSession.shared.dataTask(with: request) { data, response, error in
-            if let data, (response as? HTTPURLResponse)?.statusCode == 200 { box.data = data } else { box.error = error }
-            done.signal()
-        }.resume()
-        done.wait()
+        request.timeoutInterval = 120
+        // The file is ~3.5 MB from one small server; retry dropped connections.
+        for attempt in 1...3 where box.data == nil {
+            if attempt > 1 { UnionLog.add("Pinned libraries: retry \(attempt)"); Thread.sleep(forTimeInterval: 2) }
+            URLSession.shared.dataTask(with: request) { data, response, error in
+                if let data, (response as? HTTPURLResponse)?.statusCode == 200 { box.data = data } else { box.error = error }
+                done.signal()
+            }.resume()
+            done.wait()
+        }
         guard let data = box.data,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let payload = (json["l"] ?? json["payload"] ?? json["data"]) as? String,
@@ -509,6 +514,61 @@ enum UnionOnDeviceAnisette {
 
 // MARK: - Apple Account
 
+/// Settings → Anisette → Client Config (like SideStore's): the Mac identity
+/// sent to Apple, and how hard Union retries when Apple rejects an identity.
+enum UnionAnisetteConfig {
+    static let clientInfoKey = "UnionClientInfo"
+    static let userAgentKey = "UnionUserAgent"
+    static let attemptsKey = "UnionAnisetteAttempts"
+    static let defaultClientInfo = "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+    static let defaultUserAgent = "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"
+
+    static var clientInfo: String {
+        let v = UserDefaults.standard.string(forKey: clientInfoKey) ?? ""
+        return v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultClientInfo : v
+    }
+    static var userAgent: String {
+        let v = UserDefaults.standard.string(forKey: userAgentKey) ?? ""
+        return v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultUserAgent : v
+    }
+    static var attempts: Int {
+        let v = UserDefaults.standard.integer(forKey: attemptsKey)
+        return v == 0 ? 6 : min(max(v, 1), 20)
+    }
+
+    /// Hands the settings to the engine and to on-device anisette.
+    static func apply() {
+        typealias SetClient = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>) -> Void
+        typealias SetAttempts = @convention(c) (UInt32) -> Void
+        let info = clientInfo, agent = userAgent
+        info.withCString { i in
+            agent.withCString { a in
+                UnionLibrary.symbol(UnionLibrary.engine, "ue_set_client_info", as: SetClient.self)?(i, a)
+                UnionLibrary.symbol(UnionLibrary.anisette, "union_anisette_set_client", as: SetClient.self)?(i, a)
+            }
+        }
+        UnionLibrary.symbol(UnionLibrary.engine, "ue_set_max_attempts", as: SetAttempts.self)?(UInt32(attempts))
+    }
+
+    static func resetToDefaults() {
+        for key in [clientInfoKey, userAgentKey, attemptsKey] { UserDefaults.standard.removeObject(forKey: key) }
+    }
+}
+
+/// Whether the iPhone is on mobile data right now (for "Refresh on Mobile Data").
+enum UnionNetwork {
+    private static let monitor: NWPathMonitor = {
+        let m = NWPathMonitor()
+        m.start(queue: DispatchQueue(label: "xyz.litnis.union.network"))
+        return m
+    }()
+    static func start() { _ = monitor }
+    static var isCellular: Bool {
+        let path = monitor.currentPath
+        return path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+    }
+}
+
 enum UnionAnisetteMode: String, CaseIterable, Identifiable {
     case server
     case onDevice
@@ -609,6 +669,7 @@ final class UnionAccount: ObservableObject {
     }
 
     private init() {
+        UnionNetwork.start()
         guard let set = UnionLibrary.symbol(UnionLibrary.engine, "ue_set_question_callback", as: SetQuestionFn.self) else { return }
         set(unionQuestionCallback, nil)
     }
@@ -620,7 +681,13 @@ final class UnionAccount: ObservableObject {
             return UnionOnDeviceAnisette.headers()
         case "anisette.clientInfo":
             // Must match what UnionAnisette sends with its headers.
-            return ["client_info": legacyClientInfo, "user_agent": legacyUserAgent]
+            return ["client_info": UnionAnisetteConfig.clientInfo, "user_agent": UnionAnisetteConfig.userAgent]
+        case "anisette.newIdentity":
+            // Apple rejected this identity (-29004): forget it and make a new one.
+            UnionOnDeviceAnisette.reset()
+            UserDefaults.standard.removeObject(forKey: "UnionAnisetteIdentifier")
+            UnionLog.add("On-device anisette: new identity after Apple rejected the old one")
+            return ["ok": true]
         case "anisette.reset":
             UnionOnDeviceAnisette.reset()
             return ["ok": true]
@@ -674,6 +741,7 @@ final class UnionAccount: ObservableObject {
             throw UnionError("This build of Union is missing its signing engine.")
         }
         state = .signingIn
+        UnionAnisetteConfig.apply()
         let storage = Self.storageDirectory.path
         // Servers to try: the chosen one first, then (only if it is a built-in
         // one) the other built-in servers when Apple rejects the anisette data.

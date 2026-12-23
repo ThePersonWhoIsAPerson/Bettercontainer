@@ -324,6 +324,10 @@ final class UnionHomeScreen: ObservableObject {
     // MARK: Automatic refresh
 
     static let autoRefreshKey = "UnionAutoRefreshEnabled"
+
+    static let refreshOnCellularKey = "UnionRefreshOnCellular"
+
+    static let refreshIntervalKey = "UnionRefreshCheckHours"
     static let autoRefreshDaysKey = "UnionAutoRefreshDays"
     private static let lastAutoRefreshKey = "UnionAutoRefreshLast"
 
@@ -334,7 +338,11 @@ final class UnionHomeScreen: ObservableObject {
         guard defaults.object(forKey: Self.autoRefreshKey) as? Bool ?? true, !isBusy,
               UnionKeychain.load() != nil, UnionDevice.hasPairingFile else { return }
         let days = max(1, defaults.integer(forKey: Self.autoRefreshDaysKey) == 0 ? 2 : defaults.integer(forKey: Self.autoRefreshDaysKey))
-        guard Date().timeIntervalSince1970 - defaults.double(forKey: Self.lastAutoRefreshKey) > 4 * 3600 else { return }
+        guard Date().timeIntervalSince1970 - defaults.double(forKey: Self.lastAutoRefreshKey) > Double(max(1, defaults.integer(forKey: Self.refreshIntervalKey) == 0 ? 4 : defaults.integer(forKey: Self.refreshIntervalKey))) * 3600 else { return }
+        if UnionNetwork.isCellular && !(defaults.object(forKey: Self.refreshOnCellularKey) as? Bool ?? true) {
+            UnionLog.add("Automatic refresh skipped: on mobile data")
+            return
+        }
         let due = apps.filter { ($0.daysLeft ?? Int.max) <= days }
         let unionDue = (Self.unionDaysLeft ?? Int.max) <= days
         guard !due.isEmpty || unionDue else { return }

@@ -12,8 +12,17 @@
 import AnisetteKit
 import Foundation
 
-private let clientInfo = "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
-private let userAgent = "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"
+nonisolated(unsafe) private var clientInfo = "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+nonisolated(unsafe) private var userAgent = "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"
+
+/// Settings → Anisette → Client Config. Union calls this before each request.
+@_cdecl("union_anisette_set_client")
+public func union_anisette_set_client(_ info: UnsafePointer<CChar>, _ agent: UnsafePointer<CChar>) {
+    let i = String(cString: info).trimmingCharacters(in: .whitespacesAndNewlines)
+    let a = String(cString: agent).trimmingCharacters(in: .whitespacesAndNewlines)
+    if !i.isEmpty { clientInfo = i }
+    if !a.isEmpty { userAgent = a }
+}
 
 private final class ResultBox: @unchecked Sendable {
     var value: [String: Any] = [:]

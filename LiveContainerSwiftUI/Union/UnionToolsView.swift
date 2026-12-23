@@ -531,3 +531,116 @@ struct UnionShareSheet: UIViewControllerRepresentable {
     }
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
+
+// MARK: - Client Config (Settings → Account & Signing → Anisette)
+
+struct UnionClientConfigView: View {
+    @AppStorage(UnionAnisetteConfig.clientInfoKey) private var clientInfo = ""
+    @AppStorage(UnionAnisetteConfig.userAgentKey) private var userAgent = ""
+    @AppStorage(UnionAnisetteConfig.attemptsKey) private var attempts = 6
+    @State private var message: String?
+
+    private var identityFolders: [URL] {
+        let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Union/Engine/anisette-v2", isDirectory: true)
+        return (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Client Info").font(.headline)
+                        Spacer()
+                        Text("X-Mme-Client-Info").font(.caption.monospaced()).foregroundColor(.secondary)
+                    }
+                    TextEditor(text: Binding(get: { clientInfo.isEmpty ? UnionAnisetteConfig.defaultClientInfo : clientInfo },
+                                             set: { clientInfo = $0 }))
+                        .font(.system(.footnote, design: .monospaced))
+                        .frame(minHeight: 64)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("User Agent").font(.headline)
+                        Spacer()
+                        Text("User-Agent").font(.caption.monospaced()).foregroundColor(.secondary)
+                    }
+                    TextEditor(text: Binding(get: { userAgent.isEmpty ? UnionAnisetteConfig.defaultUserAgent : userAgent },
+                                             set: { userAgent = $0 }))
+                        .font(.system(.footnote, design: .monospaced))
+                        .frame(minHeight: 44)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                }
+            } header: {
+                Text("Primary Client Headers")
+            } footer: {
+                Text("The Mac Union pretends to be when it talks to Apple. The default (an older Mac) is the one Apple accepts with anisette data; newer ones are usually rejected with -29004.")
+            }
+
+            Section {
+                Stepper(value: Binding(get: { attempts == 0 ? 6 : attempts }, set: { attempts = $0 }), in: 1...20) {
+                    HStack {
+                        Text("Identities to Try")
+                        Spacer()
+                        Text("\(attempts == 0 ? 6 : attempts)").foregroundColor(.secondary)
+                    }
+                }
+            } header: {
+                Text("When Apple Rejects an Identity")
+            } footer: {
+                Text("Apple accepts or rejects each new anisette identity (error -29004) about half the time, and keeps that answer for it. When rejected, Union makes a new identity and tries again, up to this many times.")
+            }
+
+            Section {
+                HStack {
+                    Text("On-device identifier")
+                    Spacer()
+                    Text(UserDefaults.standard.string(forKey: "UnionAnisetteIdentifier")?.lowercased() ?? "Not made yet")
+                        .font(.caption.monospaced())
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                }
+                ForEach(identityFolders, id: \.self) { folder in
+                    HStack {
+                        Text(folder.lastPathComponent.replacingOccurrences(of: "_", with: "/"))
+                        Spacer()
+                        Button("Forget", role: .destructive) {
+                            try? FileManager.default.removeItem(at: folder)
+                            UnionLog.add("Forgot anisette identity for \(folder.lastPathComponent)")
+                            message = "Forgot the identity for \(folder.lastPathComponent)."
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+                Button("Forget All Identities", role: .destructive) {
+                    for folder in identityFolders { try? FileManager.default.removeItem(at: folder) }
+                    UnionOnDeviceAnisette.reset()
+                    UserDefaults.standard.removeObject(forKey: "UnionAnisetteIdentifier")
+                    UnionLog.add("Forgot all anisette identities")
+                    message = "All identities forgotten. The next sign-in makes new ones."
+                }
+            } header: {
+                Text("Device & Identity")
+            } footer: {
+                Text("Each anisette server, and on-device anisette, has its own saved identity (device ID and machine data).")
+            }
+
+            Section {
+                Button("Reset to Defaults") {
+                    UnionAnisetteConfig.resetToDefaults()
+                    clientInfo = ""; userAgent = ""; attempts = 6
+                    message = "Client Config reset to defaults."
+                }
+                if let message { Text(message).font(.footnote).foregroundColor(.secondary) }
+            }
+        }
+        .navigationTitle("Client Config")
+        .navigationBarTitleDisplayMode(.inline)
+        .onDisappear { UnionAnisetteConfig.apply() }
+    }
+}

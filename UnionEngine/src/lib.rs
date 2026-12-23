@@ -186,7 +186,32 @@ fn unix(date: Option<plist::Date>) -> Value {
 /// Apple only accepts anisette from these servers (and from AnisetteKit) with
 /// an older Mac identity; newer client strings give -29004 / -20970 / -22410.
 /// Tested against gsa.apple.com on 2026-12-24.
+static CLIENT_OVERRIDE: Mutex<Option<(String, String)>> = Mutex::new(None);
+static MAX_ATTEMPTS: Mutex<u32> = Mutex::new(6);
+
+/// Settings → Anisette → Client Config: replaces the Mac identity sent to Apple.
+/// Empty strings restore the default.
+#[unsafe(no_mangle)]
+pub extern "C" fn ue_set_client_info(client_info: *const c_char, user_agent: *const c_char) {
+    let ci = string(client_info).unwrap_or_default();
+    let ua = string(user_agent).unwrap_or_default();
+    *CLIENT_OVERRIDE.lock().unwrap() = if ci.trim().is_empty() || ua.trim().is_empty() {
+        None
+    } else {
+        Some((ci.trim().to_string(), ua.trim().to_string()))
+    };
+}
+
+/// How many anisette identities to try when Apple answers -29004 (1...20).
+#[unsafe(no_mangle)]
+pub extern "C" fn ue_set_max_attempts(attempts: u32) {
+    *MAX_ATTEMPTS.lock().unwrap() = attempts.clamp(1, 20);
+}
+
 fn legacy_client_info() -> AnisetteClientInfo {
+    if let Some((client_info, user_agent)) = CLIENT_OVERRIDE.lock().unwrap().clone() {
+        return AnisetteClientInfo { client_info, user_agent };
+    }
     AnisetteClientInfo {
         client_info: "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>".to_string(),
         user_agent: "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0".to_string(),
@@ -384,29 +409,53 @@ pub extern "C" fn ue_login(
     ));
 
     let result: Result<Value, Report> = runtime().block_on(async move {
-        let builder = AppleAccount::builder(&email);
-        let builder = match &anisette_url {
-            Some(url) => builder.anisette_provider(
-                RemoteV3AnisetteProvider::default_provider()?
-                    .set_url(url.trim_end_matches('/'))
-                    .set_client_info_override(Some(legacy_client_info()))
-                    // One identity per server (a server can't read another's), in a
-                    // new folder so 1.0.3's state is not reused.
-                    .set_storage(Box::new(FsStorage::new(
-                        storage_dir.join("anisette-v2").join(
-                            url.trim_start_matches("https://").trim_start_matches("http://")
-                                .chars()
-                                .map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '_' })
-                                .collect::<String>(),
-                        ),
-                    ))),
-            ),
-            None => builder.anisette_provider(OnDeviceAnisette),
+        // Apple accepts or rejects each new anisette identity (-29004, "possible
+        // environment mismatch") about half the time, and keeps that verdict for
+        // the identity. So on -29004, throw the identity away and make a new one.
+        // Tested against gsa.apple.com on 2026-12-24.
+        let identity_dir = anisette_url.as_ref().map(|url| {
+            storage_dir.join("anisette-v2").join(
+                url.trim_start_matches("https://").trim_start_matches("http://")
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '_' })
+                    .collect::<String>(),
+            )
+        });
+        let max_attempts = *MAX_ATTEMPTS.lock().unwrap();
+        let mut attempt = 0;
+        let mut account = loop {
+            attempt += 1;
+            let builder = AppleAccount::builder(&email);
+            let builder = match (&anisette_url, &identity_dir) {
+                (Some(url), Some(dir)) => builder.anisette_provider(
+                    RemoteV3AnisetteProvider::default_provider()?
+                        .set_url(url.trim_end_matches('/'))
+                        .set_client_info_override(Some(legacy_client_info()))
+                        .set_storage(Box::new(FsStorage::new(dir.clone()))),
+                ),
+                _ => builder.anisette_provider(OnDeviceAnisette),
+            };
+            match builder.login(&password, two_factor).await {
+                Ok(account) => break account,
+                Err(report) if attempt < max_attempts && format!("{report}").contains("-29004") => {
+                    log_line(format!("attempt {attempt}: Apple rejected this anisette identity (-29004); making a new one"));
+                    match &identity_dir {
+                        Some(dir) => { let _ = std::fs::remove_dir_all(dir); }
+                        None => {
+                            let _ = tokio::task::spawn_blocking(|| {
+                                question().and_then(|q| q.ask(json!({ "kind": "anisette.newIdentity" })))
+                            })
+                            .await;
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                }
+                Err(report) => return Err(report.context("Apple Account sign-in failed").into()),
+            }
         };
-        let mut account = builder
-            .login(&password, two_factor)
-            .await
-            .context("Apple Account sign-in failed")?;
+        if attempt > 1 {
+            log_line(format!("Apple accepted anisette identity number {attempt}"));
+        }
         let name = account
             .get_name()
             .map(|(first, last)| format!("{first} {last}").trim().to_string())
