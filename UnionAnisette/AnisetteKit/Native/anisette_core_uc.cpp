@@ -386,6 +386,20 @@ int32_t end_provision_uc(
     return ANISETTE_OK;
 }
 
+// Union: throws the emulator away (and with it any pending ADI session);
+// the next call loads the libraries into a fresh one.
+void reset_emulator_uc(void) {
+    std::lock_guard<std::mutex> lock(g_vm_mutex);
+    if (g_shared_vm) {
+        delete g_shared_vm;
+        g_shared_vm = nullptr;
+    }
+    g_libraries_initialized = false;
+    g_current_prov_path = "";
+    g_current_android_id = "";
+    LOG_UC("[AnisetteKit - UC] Emulator reset\n");
+}
+
 int32_t cancel_provision_uc(
     const char *lib_dir,
     const char *provisioning_dir,

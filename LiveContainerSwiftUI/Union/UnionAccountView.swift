@@ -23,36 +23,61 @@ struct UnionAccountSection: View {
     var body: some View {
         Group {
             Section {
-                switch account.state {
-                case .signedIn(let email, let name, let team):
+                if account.state == .signingIn {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Signing in with \(account.anisetteMode.title)…")
+                    }
+                } else if let saved = UnionKeychain.load() {
+                    let mode = account.anisetteMode
+                    let other: UnionAnisetteMode = mode == .server ? .onDevice : .server
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(name.isEmpty ? email : name).font(.headline)
-                        Text(email).font(.subheadline).foregroundColor(.secondary)
-                        if !team.isEmpty { Text(team).font(.caption).foregroundColor(.secondary) }
+                        if case .signedIn(_, let name, let team) = account.state {
+                            Text(name.isEmpty ? saved.email : name).font(.headline)
+                            Text(saved.email).font(.subheadline).foregroundColor(.secondary)
+                            if !team.isEmpty { Text(team).font(.caption).foregroundColor(.secondary) }
+                        } else {
+                            Text(saved.email).font(.headline)
+                        }
+                    }
+                    ForEach(UnionAnisetteMode.allCases) { item in
+                        HStack {
+                            Text(item.title)
+                            Spacer()
+                            if account.isSignedIn(with: item) {
+                                Label(account.sessionMode == item ? "Signed in · in use" : "Signed in", systemImage: "checkmark.circle.fill")
+                                    .labelStyle(.titleAndIcon)
+                                    .foregroundColor(.green)
+                            } else {
+                                Text("Not signed in").foregroundColor(.secondary)
+                            }
+                        }
+                        .font(.subheadline)
+                    }
+                    if !account.isSignedIn(with: mode) || account.sessionMode != mode || !account.isSignedIn {
+                        Button("Sign In") {
+                            Task { await run { try await account.signInWithSelectedMode() } }
+                        }
+                        .disabled(!account.isEngineAvailable)
+                        if account.isSignedIn(with: other) && !account.isSignedIn(with: mode) {
+                            Text("You stay signed in with \(other.title), and Union keeps signing apps with it until \(mode.title) works.")
+                                .font(.footnote)
+                                .foregroundColor(.secondary)
+                        }
                     }
                     Button("Sign Out", role: .destructive) { account.signOut() }
-                case .signingIn:
-                    HStack(spacing: 10) { ProgressView(); Text("Signing in…") }
-                default:
-                    if let saved = UnionKeychain.load() {
-                        Text(saved.email)
-                        Button("Sign In Again") {
-                            Task { await run { try await account.signInSilentlyIfNeeded() } }
-                        }
-                        Button("Use Another Account", role: .destructive) { account.signOut() }
-                    } else {
-                        TextField("Apple Account email", text: $email)
-                            .textContentType(.username)
-                            .keyboardType(.emailAddress)
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                        SecureField("Password", text: $password)
-                            .textContentType(.password)
-                        Button("Sign In") {
-                            Task { await run { try await account.signIn(email: email, password: password) } }
-                        }
-                        .disabled(email.isEmpty || password.isEmpty || !account.isEngineAvailable)
+                } else {
+                    TextField("Apple Account email", text: $email)
+                        .textContentType(.username)
+                        .keyboardType(.emailAddress)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                    SecureField("Password", text: $password)
+                        .textContentType(.password)
+                    Button("Sign In") {
+                        Task { await run { try await account.signIn(email: email, password: password) } }
                     }
+                    .disabled(email.isEmpty || password.isEmpty || !account.isEngineAvailable)
                 }
                 if let error {
                     Text(error).font(.footnote).foregroundColor(.orange)
@@ -96,7 +121,7 @@ struct UnionAccountSection: View {
             } footer: {
                 Text(account.anisetteMode == .server
                      ? "Apple needs anisette data to sign in. Apple accepts or rejects each new anisette identity for good (-29004). Union keeps an accepted one, makes a new one when rejected, and you can import a known-good one in Client Config."
-                     : "On-device anisette makes it on this iPhone with Apple's ADI libraries (downloaded once, about 3.5 MB). It needs this iPhone online once to set up with Apple. If Apple rejects it, switch back to Anisette Server.")
+                     : "On-device anisette makes it on this iPhone with Apple's ADI libraries (downloaded once, about 3.5 MB). Apple accepts or rejects each new identity; Union starts a completely fresh one each time, up to the Identities to Try in Client Config.")
             }
 
             Section {

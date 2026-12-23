@@ -127,6 +127,25 @@ enum UnionDevice {
     /// RemotePairing port, found over Bonjour on the loopback interface.
     static func port() -> UInt16 { UnionRemotePairingPort.resolve() }
 
+    /// Every app on this iPhone, through the pairing tunnel (like StikDebug).
+    /// `type` is "User", "System" or "Internal".
+    static func installedApps() throws -> [(id: String, name: String, debuggable: Bool, type: String)] {
+        try requirePairing()
+        guard let fn = UnionLibrary.symbol(UnionLibrary.device, "union_device_apps", as: InfoFn.self) else {
+            throw UnionError("This build of Union is missing its device component.")
+        }
+        let result = UnionLibrary.json(pairingFile.path.withCString { pairing in
+            host.withCString { fn(pairing, $0, port()) }
+        })
+        guard result["ok"] as? Bool == true, let list = result["apps"] as? [[String: Any]] else {
+            throw UnionError(result["error"] as? String ?? "Could not list this iPhone's apps.")
+        }
+        return list.compactMap { item in
+            guard let id = item["id"] as? String else { return nil }
+            return (id, item["name"] as? String ?? id, item["debuggable"] as? Bool ?? false, item["type"] as? String ?? "")
+        }
+    }
+
     static func info() throws -> (udid: String, name: String) {
         try requirePairing()
         guard let fn = UnionLibrary.symbol(UnionLibrary.device, "union_device_info", as: InfoFn.self) else {
@@ -548,6 +567,17 @@ enum UnionAnisetteConfig {
         let v = UserDefaults.standard.string(forKey: userAgentKey) ?? ""
         return v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultUserAgent : v
     }
+    /// On-device uses AnisetteKit's own Mac identity, like SideStore, unless
+    /// Client Config was changed by hand.
+    static let onDeviceDefaultClientInfo = "<MacBookPro18,3> <macOS;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+    static let onDeviceDefaultUserAgent = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)"
+    static var onDeviceClientInfo: String {
+        clientInfo == defaultClientInfo ? onDeviceDefaultClientInfo : clientInfo
+    }
+    static var onDeviceUserAgent: String {
+        userAgent == defaultUserAgent ? onDeviceDefaultUserAgent : userAgent
+    }
+
     static var attempts: Int {
         let v = UserDefaults.standard.integer(forKey: attemptsKey)
         return v == 0 ? 6 : min(max(v, 1), 20)
@@ -561,6 +591,10 @@ enum UnionAnisetteConfig {
         info.withCString { i in
             agent.withCString { a in
                 UnionLibrary.symbol(UnionLibrary.engine, "ue_set_client_info", as: SetClient.self)?(i, a)
+            }
+        }
+        onDeviceClientInfo.withCString { i in
+            onDeviceUserAgent.withCString { a in
                 UnionLibrary.symbol(UnionLibrary.anisette, "union_anisette_set_client", as: SetClient.self)?(i, a)
             }
         }
@@ -668,6 +702,28 @@ final class UnionAccount: ObservableObject {
         didSet { UserDefaults.standard.set(anisetteURL, forKey: "UnionAnisetteURL") }
     }
 
+    /// Anisette modes this account has signed in with. Each mode has its own
+    /// sign-in; switching modes never signs you out of the other one.
+    @Published private(set) var signedInModes: Set<UnionAnisetteMode> = UnionAccount.savedSignedInModes() {
+        didSet { UserDefaults.standard.set(signedInModes.map(\.rawValue), forKey: "UnionSignedInModes") }
+    }
+    /// The mode of the session Union signs apps with right now.
+    @Published private(set) var sessionMode: UnionAnisetteMode? = UnionAnisetteMode(rawValue: UserDefaults.standard.string(forKey: "UnionSessionMode") ?? "") {
+        didSet { UserDefaults.standard.set(sessionMode?.rawValue, forKey: "UnionSessionMode") }
+    }
+
+    nonisolated private static func savedSignedInModes() -> Set<UnionAnisetteMode> {
+        if let list = UserDefaults.standard.stringArray(forKey: "UnionSignedInModes") {
+            return Set(list.compactMap(UnionAnisetteMode.init(rawValue:)))
+        }
+        // Before 1.0.9 only one sign-in was kept; it was made with a server.
+        return UnionKeychain.load() != nil ? [.server] : []
+    }
+
+    func isSignedIn(with mode: UnionAnisetteMode) -> Bool {
+        signedInModes.contains(mode) && UnionKeychain.load() != nil
+    }
+
     /// 1.0.3 defaulted to litnis.xyz, which Apple currently rejects.
     nonisolated private static func savedAnisetteURL() -> String {
         let saved = UserDefaults.standard.string(forKey: "UnionAnisetteURL") ?? ""
@@ -723,7 +779,7 @@ final class UnionAccount: ObservableObject {
             return UnionOnDeviceAnisette.headers()
         case "anisette.clientInfo":
             // Must match what UnionAnisette sends with its headers.
-            return ["client_info": UnionAnisetteConfig.clientInfo, "user_agent": UnionAnisetteConfig.userAgent]
+            return ["client_info": UnionAnisetteConfig.onDeviceClientInfo, "user_agent": UnionAnisetteConfig.onDeviceUserAgent]
         case "anisette.newIdentity":
             // Apple rejected this identity (-29004): forget it and make a new one.
             UnionOnDeviceAnisette.reset()
@@ -775,20 +831,36 @@ final class UnionAccount: ObservableObject {
         guard let saved = UnionKeychain.load() else {
             throw UnionError("Sign in to your Apple Account in Settings → Account & Signing.")
         }
-        try await signIn(email: saved.email, password: saved.password)
+        // Use the mode that last worked, not whatever is selected right now.
+        let mode = sessionMode ?? signedInModes.first ?? anisetteMode
+        try await signIn(email: saved.email, password: saved.password, mode: mode)
     }
 
-    func signIn(email: String, password: String) async throws {
+    /// Signs in with the selected anisette mode (Settings → Sign In).
+    func signInWithSelectedMode() async throws {
+        guard let saved = UnionKeychain.load() else {
+            throw UnionError("Enter your Apple Account first.")
+        }
+        try await signIn(email: saved.email, password: saved.password, mode: anisetteMode)
+    }
+
+    var engineHasSession: Bool {
+        UnionLibrary.symbol(UnionLibrary.engine, "ue_is_signed_in", as: BoolFn.self)?() ?? false
+    }
+
+    func signIn(email: String, password: String, mode: UnionAnisetteMode? = nil) async throws {
         guard let login = UnionLibrary.symbol(UnionLibrary.engine, "ue_login", as: LoginFn.self) else {
             throw UnionError("This build of Union is missing its signing engine.")
         }
+        let mode = mode ?? anisetteMode
+        let previousState = state
         state = .signingIn
         UnionAnisetteConfig.apply()
         let storage = Self.storageDirectory.path
         // Servers to try: the chosen one first, then (only if it is a built-in
         // one) the other built-in servers when Apple rejects the anisette data.
         var servers: [String?]
-        if anisetteMode == .onDevice {
+        if mode == .onDevice {
             servers = [nil]
         } else {
             let chosen = anisetteURL.trimmingCharacters(in: .whitespaces).isEmpty ? Self.defaultAnisetteURL : anisetteURL.trimmingCharacters(in: .whitespaces)
@@ -832,11 +904,18 @@ final class UnionAccount: ObservableObject {
             // The first (chosen) server's error is the useful one.
             var message = firstError ?? (result["error"] as? String ?? "Sign-in failed.")
             if tried.count > 1 { message += " (also tried: \(tried.dropFirst().joined(separator: ", ")))" }
-            state = .failed(message)
+            // A failed sign-in keeps the engine's earlier session: stay signed in with it.
+            if engineHasSession, case .signedIn = previousState {
+                state = previousState
+            } else {
+                state = .failed(message)
+            }
             throw UnionError(message)
         }
         UnionLog.add("Signed in, team \(result["teamID"] as? String ?? "?")")
         UnionKeychain.save(email: email, password: password)
+        signedInModes.insert(mode)
+        sessionMode = mode
         state = .signedIn(email: email, name: result["name"] as? String ?? "", team: result["teamName"] as? String ?? (result["teamID"] as? String ?? ""))
         await shareCertificateWithLiveContainer()
     }
@@ -844,6 +923,8 @@ final class UnionAccount: ObservableObject {
     func signOut() {
         UnionLibrary.symbol(UnionLibrary.engine, "ue_logout", as: VoidFn.self)?()
         UnionKeychain.delete()
+        signedInModes = []
+        sessionMode = nil
         state = .signedOut
     }
 

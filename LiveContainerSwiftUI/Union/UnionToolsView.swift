@@ -397,7 +397,7 @@ struct UnionDebugView: View {
                     UnionOnDeviceAnisette.deleteLibraries()
                     message = "They will be downloaded on the next on-device sign-in."
                 }
-                Button("Sign In Again Now") {
+                Button("Sign In Now") {
                     Task {
                         do {
                             UnionLibrary.symbol(UnionLibrary.engine, "ue_logout", as: (@convention(c) () -> Void).self)?()

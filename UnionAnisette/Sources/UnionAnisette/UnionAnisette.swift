@@ -1,27 +1,29 @@
 //
 //  UnionAnisette.swift
 //
-//  On-device anisette for Union, built on AnisetteKit. Two fixes over the
-//  defaults SideStore used, both applied through AnisetteKit's own options:
-//  - the client info is an older Mac ("Mac OS X;10.12.6"): with ADI's data
-//    Apple answers newer Mac identities with -29004 / -20970 (tested
-//    2026-12-24 against gsa.apple.com);
-//  - the device ID is sent in lowercase (uppercase gave Apple error -29004).
+//  On-device anisette for Union, built on AnisetteKit, set up the way
+//  SideStore uses it: AnisetteKit's own Mac identity (macOS 26.6) and its
+//  uppercase device ID, unless Client Config sets another identity.
+//  (Union 1.0.4-1.0.8 sent an old macOS 10.12 identity; Apple answered the
+//  last provisioning step with HTTP 401.)
 //
 
 import AnisetteKit
 import Foundation
 
-nonisolated(unsafe) private var clientInfo = "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
-nonisolated(unsafe) private var userAgent = "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"
+private let kitClientInfo = "<MacBookPro18,3> <macOS;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+private let kitUserAgent = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.akd/1.0)"
+nonisolated(unsafe) private var clientInfo = kitClientInfo
+nonisolated(unsafe) private var userAgent = kitUserAgent
 
 /// Settings → Anisette → Client Config. Union calls this before each request.
 @_cdecl("union_anisette_set_client")
 public func union_anisette_set_client(_ info: UnsafePointer<CChar>, _ agent: UnsafePointer<CChar>) {
     let i = String(cString: info).trimmingCharacters(in: .whitespacesAndNewlines)
     let a = String(cString: agent).trimmingCharacters(in: .whitespacesAndNewlines)
-    if !i.isEmpty { clientInfo = i }
-    if !a.isEmpty { userAgent = a }
+    // Empty means "AnisetteKit's own identity".
+    clientInfo = i.isEmpty ? kitClientInfo : i
+    userAgent = a.isEmpty ? kitUserAgent : a
 }
 
 private final class ResultBox: @unchecked Sendable {
@@ -55,14 +57,12 @@ public func union_anisette_headers(_ provisioningDir: UnsafePointer<CChar>,
                                             userAgent: userAgent,
                                             libraryDirectoryResolver: { libraries })
             var headers = AnisetteRequestHeaders()
-            headers.deviceID = uuid.uuidString.lowercased()
             headers.clientInfo = clientInfo
             headers.userAgent = userAgent
             let (result, _) = try await client.getAnisetteData(identifier: uuid, storage: .disk, headers: headers)
             var out: [String: Any] = result
             out["client_info"] = clientInfo
             out["user_agent"] = userAgent
-            if let id = out["X-Mme-Device-Id"] as? String { out["X-Mme-Device-Id"] = id.lowercased() }
             box.value = out
         } catch {
             box.value = ["error": error.localizedDescription]
@@ -78,5 +78,6 @@ public func union_anisette_headers(_ provisioningDir: UnsafePointer<CChar>,
 /// Forgets this device's provisioning (adi.pb), so the next request provisions again.
 @_cdecl("union_anisette_reset")
 public func union_anisette_reset(_ provisioningDir: UnsafePointer<CChar>) {
+    anisetteKitResetEmulator()
     try? FileManager.default.removeItem(atPath: String(cString: provisioningDir))
 }

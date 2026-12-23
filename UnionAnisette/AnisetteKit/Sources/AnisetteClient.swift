@@ -288,6 +288,7 @@ extension AnisetteClient {
             _ = cancel_provision_c(lib, provisioningDir.path, bytes, provResult.session)
             #else
             _ = cancel_provision_uc(lib, provisioningDir.path, bytes, provResult.session)
+            reset_emulator_uc()
             #endif
             debugLog("[AnisetteKit] Provisioning failed; ended ADI session \(provResult.session)")
             throw error

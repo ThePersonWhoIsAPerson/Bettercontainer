@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import anisette_core
 
 // for linux, win
 #if canImport(FoundationNetworking)
@@ -44,4 +45,11 @@ public func safeTimeZoneAbbreviation(for timeZone: TimeZone, date: Date = Date()
         return AnisetteConstants.defaultTimeZone
     }
     return abbr
+}
+
+/// Union: drops the emulator and any pending ADI session (iOS only).
+public func anisetteKitResetEmulator() {
+    #if !os(macOS)
+    reset_emulator_uc()
+    #endif
 }

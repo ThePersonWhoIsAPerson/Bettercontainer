@@ -65,6 +65,28 @@ enum UnionWorkspace {
         object.responds(to: NSSelectorFromString(key)) ? object.value(forKey: key) : nil
     }
 
+    /// Every user app: what iOS lets Union see, plus the full list from this
+    /// iPhone's installer through the pairing tunnel (StikDebug's way), which
+    /// includes the apps iOS hides from Union.
+    static func allUserApps() async -> [UnionInstalledApp] {
+        var byID: [String: UnionInstalledApp] = [:]
+        for app in userApps() { byID[app.bundleID] = app }
+        if UnionDevice.hasPairingFile {
+            let device = await Task.detached(priority: .userInitiated) { () -> [UnionInstalledApp] in
+                do {
+                    return try UnionDevice.installedApps()
+                        .filter { $0.type == "User" }
+                        .map { UnionInstalledApp(bundleID: $0.id, name: $0.name, debuggable: $0.debuggable) }
+                } catch {
+                    UnionLog.add("App list from this iPhone failed: \(error.localizedDescription)")
+                    return []
+                }
+            }.value
+            for app in device { byID[app.bundleID] = app }
+        }
+        return byID.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
     private static var iconCache: [String: UIImage] = [:]
 
     /// The Home Screen icon of an installed app (private UIKit call; nil if iOS refuses).
@@ -403,6 +425,7 @@ struct UnionHomeScreenSection: View {
 
     private func reloadOthers() {
         otherApps = UnionWorkspace.userApps()
+        Task { otherApps = await UnionWorkspace.allUserApps() }
     }
 
     private var filtered: [UnionHomeScreenApp] {

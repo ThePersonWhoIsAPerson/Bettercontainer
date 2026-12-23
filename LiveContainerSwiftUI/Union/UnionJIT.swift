@@ -173,8 +173,11 @@ struct UnionJITView: View {
             }
             .navigationTitle("JIT")
             .searchable(text: $search)
-            .onAppear { apps = UnionWorkspace.userApps() }
-            .refreshable { apps = UnionWorkspace.userApps() }
+            .onAppear {
+                if apps.isEmpty { apps = UnionWorkspace.userApps() }
+                Task { apps = await UnionWorkspace.allUserApps() }
+            }
+            .refreshable { apps = await UnionWorkspace.allUserApps() }
         }
         .navigationViewStyle(StackNavigationViewStyle())
     }

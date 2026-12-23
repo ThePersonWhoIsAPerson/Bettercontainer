@@ -117,6 +117,8 @@ int32_t end_provision_uc(
     char **out_json
 );
 
+void reset_emulator_uc(void);
+
 int32_t cancel_provision_uc(
     const char *lib_dir,
     const char *provisioning_dir,

@@ -255,6 +255,55 @@ public func union_device_info(_ pairingPath: UnsafePointer<CChar>, _ host: Unsaf
     }
 }
 
+/// Every app on this iPhone, from installation_proxy (StikDebug's way).
+/// Returns malloc'd JSON {"ok":true,"apps":[{"id","name","debuggable","type"}]}.
+@_cdecl("union_device_apps")
+public func union_device_apps(_ pairingPath: UnsafePointer<CChar>, _ host: UnsafePointer<CChar>, _ port: UInt16) -> UnsafeMutablePointer<CChar>? {
+    do {
+        let tunnel = try openTunnel(pairingPath, host, port)
+        var installer: OpaquePointer?
+        if let error = installation_proxy_connect_rsd(tunnel.adapter, tunnel.handshake, &installer) {
+            throw PairingError(consume(error, fallback: "Could not open the installer on this iPhone."))
+        }
+        guard let installer else { throw PairingError("Could not open the installer on this iPhone.") }
+        defer { installation_proxy_client_free(installer) }
+
+        var rawApps: UnsafeMutableRawPointer?
+        var count = 0
+        if let error = installation_proxy_get_apps(installer, nil, nil, 0, &rawApps, &count) {
+            throw PairingError(consume(error, fallback: "Could not list the apps on this iPhone."))
+        }
+        var apps: [[String: Any]] = []
+        if let rawApps, count > 0 {
+            let list = rawApps.assumingMemoryBound(to: plist_t?.self)
+            defer {
+                for index in 0..<count { plist_free(list[index]) }
+                idevice_data_free(rawApps.assumingMemoryBound(to: UInt8.self), UInt(count * MemoryLayout<plist_t?>.stride))
+            }
+            for index in 0..<count {
+                var binary: UnsafeMutablePointer<CChar>?
+                var length: UInt32 = 0
+                guard plist_to_bin(list[index], &binary, &length) == PLIST_ERR_SUCCESS, let binary, length > 0 else { continue }
+                let data = Data(bytes: binary, count: Int(length))
+                plist_mem_free(binary)
+                guard let info = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
+                      let id = info["CFBundleIdentifier"] as? String else { continue }
+                let type = info["ApplicationType"] as? String ?? ""
+                let name = [info["CFBundleDisplayName"], info["CFBundleName"]]
+                    .compactMap { $0 as? String }.first { !$0.isEmpty } ?? id
+                let entitlements = info["Entitlements"] as? [String: Any]
+                apps.append(["id": id, "name": name, "type": type,
+                             "debuggable": entitlements?["get-task-allow"] as? Bool ?? false])
+            }
+        }
+        return jsonString(["ok": true, "apps": apps])
+    } catch let error as PairingError {
+        return jsonString(["ok": false, "error": error.message])
+    } catch {
+        return jsonString(["ok": false, "error": "\(error)"])
+    }
+}
+
 public typealias UnionInstallProgress = @convention(c) (Double, UnsafeMutableRawPointer?) -> Void
 
 private final class InstallProgressBox {
