@@ -61,7 +61,7 @@ enum LCBrowseActions {
         guard let installed = installedApp(bundleId: bundleId, in: model),
               let relativePath = installed.appInfo.relativeBundlePath else { return }
         var components = URLComponents()
-        components.scheme = "livecontainer"
+        components.scheme = "union"
         components.host = "livecontainer-launch"
         components.queryItems = [URLQueryItem(name: "bundle-name", value: relativePath)]
         guard let url = components.url else { return }
@@ -594,7 +594,7 @@ struct LCBrowseView: View {
         return true
     }
 
-    /// livecontainer://source?url=... adds a source.
+    /// union://source?url=... adds a source.
     private func handleURL(_ url: URL) {
         guard url.host == "source",
               let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?

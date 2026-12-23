@@ -547,7 +547,7 @@ enum LCBuiltInJIT {
     private typealias TXMFn = @convention(c) () -> Int32
 
     /// StikJIT's blocking calls must run in order on one serial queue.
-    private static let queue = DispatchQueue(label: "com.kdt.livecontainer.builtin-stikjit", qos: .userInitiated)
+    private static let queue = DispatchQueue(label: "xyz.litnis.union.builtin-stikjit", qos: .userInitiated)
 
     private final class OnceFlag: @unchecked Sendable {
         private let lock = NSLock()
@@ -577,7 +577,59 @@ enum LCBuiltInJIT {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("StikJIT")
     }
     static var pairingFileURL: URL { stikJITDirectory.appendingPathComponent("pairingFile.plist") }
-    static var hasPairingFile: Bool { FileManager.default.isReadableFile(atPath: pairingFileURL.path) }
+    static var hasPairingFile: Bool {
+        syncPairingWithSideStore()
+        return FileManager.default.isReadableFile(atPath: pairingFileURL.path)
+    }
+
+    // MARK: Union: one pairing file for SideStore and StikJIT
+
+    /// Built-in SideStore keeps its pairing files in its own Documents folder.
+    static var sideStoreDocuments: URL {
+        LCPath.docPath.appendingPathComponent("SideStore/Documents", isDirectory: true)
+    }
+    static var sideStoreRemotePairingURL: URL { sideStoreDocuments.appendingPathComponent("PairingFile_RemoteRP.plist") }
+    static var sideStoreLockdownPairingURL: URL { sideStoreDocuments.appendingPathComponent("PairingFile_Lockdown.plist") }
+
+    /// "remote" for RPPairing files, "lockdown" for classic ones, nil if unreadable.
+    static func pairingKind(at url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else { return nil }
+        if plist["HostID"] != nil || plist["HostPrivateKey"] != nil { return "lockdown" }
+        if plist["private_key"] != nil || plist["public_key"] != nil { return "remote" }
+        return nil
+    }
+
+    private static func modified(_ url: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    }
+
+    /// Keeps StikJIT and SideStore on the same pairing file: the newest one
+    /// wins, preferring SideStore's remote (RPPairing) file, and a file that
+    /// only StikJIT has is given to SideStore as well.
+    static func syncPairingWithSideStore() {
+        let fm = FileManager.default
+        let candidates = [sideStoreRemotePairingURL, sideStoreLockdownPairingURL].filter { fm.isReadableFile(atPath: $0.path) }
+        let stik = pairingFileURL
+        let stikDate = modified(stik)
+
+        if let best = candidates.max(by: { (modified($0) ?? .distantPast) < (modified($1) ?? .distantPast) }),
+           pairingKind(at: best) != nil,
+           stikDate == nil || (modified(best) ?? .distantPast) > stikDate! {
+            try? fm.createDirectory(at: stikJITDirectory, withIntermediateDirectories: true)
+            if let data = try? Data(contentsOf: best) {
+                try? data.write(to: stik, options: .atomic)
+            }
+            return
+        }
+
+        // StikJIT has a file SideStore doesn't: share it the other way.
+        guard stikDate != nil, let kind = pairingKind(at: stik) else { return }
+        let target = kind == "remote" ? sideStoreRemotePairingURL : sideStoreLockdownPairingURL
+        guard !fm.fileExists(atPath: target.path), fm.fileExists(atPath: sideStoreDocuments.path),
+              let data = try? Data(contentsOf: stik) else { return }
+        try? data.write(to: target, options: .atomic)
+    }
     private static var ddiDirectory: URL {
         FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("StikJIT")
     }
@@ -700,7 +752,7 @@ enum LCBuiltInJIT {
                 monitor.cancel()
                 continuation.resume(returning: wifi)
             }
-            monitor.start(queue: DispatchQueue(label: "com.kdt.livecontainer.wifi-check"))
+            monitor.start(queue: DispatchQueue(label: "xyz.litnis.union.wifi-check"))
         }
     }
 
@@ -722,7 +774,7 @@ enum LCBuiltInJIT {
                 default: break
                 }
             }
-            connection.start(queue: DispatchQueue(label: "com.kdt.livecontainer.lockdown-probe"))
+            connection.start(queue: DispatchQueue(label: "xyz.litnis.union.lockdown-probe"))
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { finish(false) }
         }
     }
@@ -734,7 +786,7 @@ enum LCBuiltInJIT {
         components.scheme = "shortcuts"
         components.host = "x-callback-url"
         components.path = "/run-shortcut"
-        let back = "\(UserDefaults.lcAppUrlScheme() ?? "livecontainer")://cellular-jit-done"
+        let back = "\(UserDefaults.lcAppUrlScheme() ?? "union")://cellular-jit-done"
         components.queryItems = [
             URLQueryItem(name: "name", value: name),
             URLQueryItem(name: "x-success", value: back),

@@ -407,7 +407,7 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
 }
 
 + (NSArray<NSString*>*)lcUnorderedUrlSchemes {
-    NSArray<NSString *> *defaultSchemes = @[@"livecontainer", @"livecontainer2", @"livecontainer3"];
+    NSArray<NSString *> *defaultSchemes = @[@"union", @"union2", @"union3"];
     return defaultSchemes;
 }
 
@@ -525,7 +525,7 @@ static BOOL LCJITRunShortcut(NSString *name) {
     c.scheme = @"shortcuts";
     c.host = @"x-callback-url";
     c.path = @"/run-shortcut";
-    NSString *back = [NSString stringWithFormat:@"%@://cellular-jit-done", NSUserDefaults.lcAppUrlScheme ?: @"livecontainer"];
+    NSString *back = [NSString stringWithFormat:@"%@://cellular-jit-done", NSUserDefaults.lcAppUrlScheme ?: @"union"];
     c.queryItems = @[
         [NSURLQueryItem queryItemWithName:@"name" value:name],
         [NSURLQueryItem queryItemWithName:@"x-success" value:back],

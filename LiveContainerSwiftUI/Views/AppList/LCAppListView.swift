@@ -140,6 +140,12 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 .padding()
                 .animation(searchContext.isTyping ? nil : .easeInOut, value: filteredApps)
 
+                if sharedModel.multiLCStatus != 2 {
+                    LCSideStoreAppsSection(query: searchContext.debouncedQuery) {
+                        LCUtils.openSideStore(delegate: self)
+                    }
+                }
+
                 VStack {
                     if LCUtils.appGroupUserDefault.bool(forKey: "LCStrictHiding") {
                         if sharedModel.isHiddenAppUnlocked {

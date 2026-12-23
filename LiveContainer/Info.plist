@@ -7,7 +7,7 @@
 	<key>MusicHapticsSupported</key>
 	<true/>
 	<key>CFBundleDisplayName</key>
-	<string>LiveContainer</string>
+	<string>Union</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
@@ -36,14 +36,14 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>3.8.16</string>
+	<string>1.0</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>com.kdt.livecontainer.urlscheme</string>
+			<string>xyz.litnis.union.urlscheme</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>livecontainer</string>
@@ -51,7 +51,7 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>3.8.16</string>
+	<string>1.0</string>
 	<key>GCSupportedGameControllers</key>
 	<array>
 		<dict>
@@ -229,7 +229,7 @@
 	</array>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
-		<string>com.kdt.livecontainer.bgtask.*</string>
+		<string>xyz.litnis.union.bgtask.*</string>
 	</array>
 	<key>UIDeviceFamily</key>
 	<array>

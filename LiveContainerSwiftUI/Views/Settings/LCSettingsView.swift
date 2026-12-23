@@ -95,6 +95,270 @@ struct LCSettingsView: View {
     var body: some View {
         NavigationView {
             Form {
+                Section {
+                    statusCard
+                }
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+
+                Section {
+                    if sharedModel.multiLCStatus != 2 || (store != .Unknown && store != .ADP) || LCUtils.isAppGroupAltStoreLike() {
+                        settingsRow("Account & Signing", icon: "person.crop.circle.fill", color: .blue,
+                                    subtitle: certificateDataFound ? "Certificate ready" : "Set up signing") { accountPage }
+                    }
+                    settingsRow("Pairing & JIT", icon: "bolt.fill", color: .orange, subtitle: jitSubtitle) { jitPage }
+                } header: {
+                    Text("Setup")
+                }
+
+                Section {
+                    settingsRow("Apps & Launching", icon: "square.stack.3d.up.fill", color: .purple,
+                                subtitle: "Multitasking, signing, hiding") { appsPage }
+                    settingsRow("Permissions", icon: "hand.raised.fill", color: .green,
+                                subtitle: "What each app may use") {
+                        LCAppPermissionsView()
+                    }
+                    settingsRow("Appearance", icon: "paintbrush.fill", color: .pink,
+                                subtitle: "Colours and icons") { appearancePage }
+                } header: {
+                    Text("Apps")
+                }
+
+                Section {
+                    settingsRow("Storage & Data", icon: "internaldrive.fill", color: .gray,
+                                subtitle: "Space used, backups, clean-up") { storagePage }
+                }
+
+                Section {
+                    settingsRow("About Union", icon: "info.circle.fill", color: .indigo, subtitle: nil) { aboutPage }
+                    if sharedModel.developerMode {
+                        settingsRow("Developer", icon: "hammer.fill", color: .red, subtitle: "Debug options") { developerPage }
+                    }
+                }
+
+                VStack{
+                    Text(LCUtils.getVersionInfo())
+                        .foregroundStyle(.gray)
+                        .onTapGesture(count: 5) {
+                            sharedModel.developerMode = true
+                        }
+                }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                    .background(Color(UIColor.systemGroupedBackground))
+                    .listRowInsets(EdgeInsets())
+            }
+            .navigationBarTitle("lc.tabView.settings".loc)
+        }
+        .fileImporter(isPresented: $builtInJITPairingImporterShown, allowedContentTypes: [.propertyList, .data, .item]) { result in
+            switch result {
+            case .success(let url):
+                do {
+                    try LCBuiltInJIT.importPairingFile(from: url)
+                    builtInJITHasPairingFile = true
+                    builtInJITStatus = ""
+                    successInfo = "Pairing file imported."
+                    successShow = true
+                } catch {
+                    errorInfo = "Could not import the pairing file: \(error.localizedDescription)"
+                    errorShow = true
+                }
+            case .failure(let error):
+                errorInfo = error.localizedDescription
+                errorShow = true
+            }
+        }
+        .alert("lc.common.error".loc, isPresented: $errorShow){
+        } message: {
+            Text(errorInfo)
+        }
+        .alert("lc.common.success".loc, isPresented: $successShow){
+        } message: {
+            Text(successInfo)
+        }
+        .alert("lc.settings.importCertificate".loc, isPresented: $certificateImportAlert.show) {
+            Button {
+                certificateImportAlert.close(result: true)
+            } label: {
+                Text("lc.common.ok".loc)
+            }
+
+            Button("lc.common.cancel".loc, role: .cancel) {
+                certificateImportAlert.close(result: false)
+            }
+        } message: {
+            Text("lc.settings.importCertificateDesc".loc)
+        }
+        .alert("lc.settings.removeCertificate".loc, isPresented: $certificateRemoveAlert.show) {
+            Button(role: .destructive) {
+                certificateRemoveAlert.close(result: true)
+            } label: {
+                Text("lc.common.ok".loc)
+            }
+
+            Button("lc.common.cancel".loc, role: .cancel) {
+                certificateRemoveAlert.close(result: false)
+            }
+        } message: {
+            Text("lc.settings.removeCertificateDesc".loc)
+        }
+        .alert("lc.settings.importCertFromBuiltinSideStore".loc, isPresented: $certificateImportFromBuiltInSideStoreAlert.show) {
+            Button {
+                certificateImportFromBuiltInSideStoreAlert.close(result: true)
+            } label: {
+                Text("lc.common.ok".loc)
+            }
+            Button("lc.common.cancel".loc, role: .cancel) {
+                certificateImportFromBuiltInSideStoreAlert.close(result: false)
+            }
+        } message: {
+            Text("lc.settings.importCertFromBuiltinSideStoreDesc".loc)
+        }
+        .betterFileImporter(isPresented: $certificateImportFileAlert.show, types: [.p12], multiple: false, callback: { fileUrls in
+            certificateImportFileAlert.close(result: fileUrls[0])
+        }, onDismiss: {
+            certificateImportFileAlert.close(result: nil)
+        })
+        .textFieldAlert(
+            isPresented: $certificateImportPasswordAlert.show,
+            title: "lc.settings.importCertificateInputPassword".loc,
+            text: $certificateImportPasswordAlert.initVal,
+            placeholder: "",
+            action: { newText in
+                certificateImportPasswordAlert.close(result: newText)
+            },
+            actionCancel: {_ in
+                certificateImportPasswordAlert.close(result: nil)
+                certificateImportPasswordAlert.show = false
+            }
+        )
+        .navigationViewStyle(StackNavigationViewStyle())
+        .onAppear() {
+            if !isViewAppeared {
+                guard sharedModel.selectedTab == .settings, let link = sharedModel.deepLink else { return }
+                sharedModel.deepLink = nil
+                handleURL(url: link)
+                isViewAppeared = true
+            }
+        }
+        .onChange(of: sharedModel.deepLink) { link in
+            guard sharedModel.selectedTab == .settings, let link else { return }
+            sharedModel.deepLink = nil
+            handleURL(url: link)
+        }
+    }
+    
+    // MARK: Union settings layout
+
+    private func settingsRow<Destination: View>(_ title: String, icon: String, color: Color, subtitle: String?,
+                                                @ViewBuilder destination: () -> Destination) -> some View {
+        NavigationLink {
+            destination()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 30, height: 30)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(color))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                    if let subtitle {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    private var pairingSummary: String {
+        let fm = FileManager.default
+        if fm.isReadableFile(atPath: LCBuiltInJIT.sideStoreRemotePairingURL.path) { return "Remote, shared" }
+        if fm.isReadableFile(atPath: LCBuiltInJIT.sideStoreLockdownPairingURL.path) { return "Lockdown, shared" }
+        if builtInJITHasPairingFile { return "Imported" }
+        return "Missing"
+    }
+
+    private var jitSubtitle: String {
+        if JITEnabler == .BuiltInStikJIT {
+            return builtInJITHasPairingFile ? "Built-in StikJIT, ready" : "Built-in StikJIT, needs pairing"
+        }
+        return JITEnabler.displayName
+    }
+
+    private var unionIcon: UIImage? {
+        if let icons = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any],
+           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+           let files = primary["CFBundleIconFiles"] as? [String],
+           let name = files.last,
+           let image = UIImage(named: name) {
+            return image
+        }
+        return nil
+    }
+
+    private var statusCard: some View {
+        VStack(spacing: 14) {
+            HStack(spacing: 14) {
+                Group {
+                    if let unionIcon {
+                        Image(uiImage: unionIcon).resizable()
+                    } else {
+                        Image(systemName: "circle.circle.fill").resizable().foregroundColor(.accentColor)
+                    }
+                }
+                .frame(width: 60, height: 60)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Union")
+                        .font(.system(size: 22, weight: .bold))
+                    Text("LiveContainer + SideStore + StikDebug")
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
+                }
+                Spacer()
+            }
+            HStack(spacing: 8) {
+                statusChip("Signing", ok: certificateDataFound)
+                statusChip("Pairing", ok: builtInJITHasPairingFile)
+                statusChip("JIT", ok: JITEnabler != .BuiltInStikJIT || builtInJITHasPairingFile)
+            }
+        }
+        .padding(16)
+        .background(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(Color(.secondarySystemGroupedBackground))
+        )
+    }
+
+    private func statusChip(_ title: String, ok: Bool) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
+                .foregroundColor(ok ? .green : .orange)
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity)
+        .background(Capsule().fill(Color(.tertiarySystemFill)))
+    }
+
+    private var accountPage: some View {
+        Form {
+                Section {
+                    Button {
+                        LCUtils.openSideStore()
+                    } label: {
+                        Label("Open SideStore", systemImage: "arrow.up.forward.app")
+                    }
+                } header: {
+                    Text("Apple Account")
+                } footer: {
+                    Text("Sign in, install and refresh Home Screen apps in SideStore. Union reads the certificate from SideStore so both sign with the same one.")
+                }
                 if sharedModel.multiLCStatus != 2 {
                     Section{
                         if !certificateDataFound {
@@ -159,19 +423,25 @@ struct LCSettingsView: View {
                         Text("lc.settings.multiLCDesc".loc)
                     }
                 }
-                
-                if #available(iOS 16.1, *) {
-                    Section {
-                        NavigationLink {
-                            LCMultitaskSettingView()
-                        } label: {
-                            Text("lc.appBanner.multitask".loc)
-                        }
-                    } footer: {
-                        Text("lc.settings.multitaskDesc".loc)
+        }
+        .navigationTitle("Account & Signing")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var jitPage: some View {
+        Form {
+                Section {
+                    HStack {
+                        Text("Pairing file")
+                        Spacer()
+                        Text(pairingSummary)
+                            .foregroundColor(pairingSummary == "Missing" ? .red : .secondary)
                     }
+                } header: {
+                    Text("Shared pairing")
+                } footer: {
+                    Text("Union uses one pairing file for both SideStore and StikJIT. Make or import it once, in either place, and both use it.")
                 }
-                
                 Section {
                     if JITEnabler == .SideJITServer || JITEnabler == .JITStreamerEBLegacy {
                         HStack {
@@ -209,7 +479,24 @@ struct LCSettingsView: View {
                         Text("lc.settings.JitDesc".loc)
                     }
                 }
-                
+        }
+        .navigationTitle("Pairing & JIT")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var appsPage: some View {
+        Form {
+                if #available(iOS 16.1, *) {
+                    Section {
+                        NavigationLink {
+                            LCMultitaskSettingView()
+                        } label: {
+                            Text("lc.appBanner.multitask".loc)
+                        }
+                    } footer: {
+                        Text("lc.settings.multitaskDesc".loc)
+                    }
+                }
                 Section {
                     Picker(selection: $selected32BitEmulator) {
                         ForEach(sharedModel.arm32EmuApps, id: \.self) { app in
@@ -219,22 +506,6 @@ struct LCSettingsView: View {
                     } label: {
                         Text("lc.settings.selected32BitEmulator".loc)
                     }
-                }
-                
-                Section{
-                    Toggle(isOn: $dynamicColors) {
-                        Text("lc.settings.dynamicColors".loc)
-                    }
-                    if #available(iOS 18.0, *) {
-                        Toggle(isOn: $darkModeIcon) {
-                            Text("lc.settings.darkModeIcon".loc)
-                        }
-                    }
-                    
-                } header: {
-                    Text("lc.settings.interface".loc)
-                } footer: {
-                    Text("lc.settings.dynamicColors.desc".loc)
                 }
                 Section{
                     Toggle(isOn: $frameShortIcon) {
@@ -279,23 +550,35 @@ struct LCSettingsView: View {
                 } footer: {
                     Text("lc.settings.dontSignDesc".loc)
                 }
+        }
+        .navigationTitle("Apps & Launching")
+        .navigationBarTitleDisplayMode(.inline)
+    }
 
-                Section {
-                    Button {
-                        clearNotifications()
-                    } label: {
-                        Text("lc.settings.clearNotifications".loc)
+    private var appearancePage: some View {
+        Form {
+                Section{
+                    Toggle(isOn: $dynamicColors) {
+                        Text("lc.settings.dynamicColors".loc)
                     }
-                }
-
-                Section {
-                    NavigationLink {
-                        LCAppPermissionsView()
-                    } label: {
-                        Text("App Permissions")
+                    if #available(iOS 18.0, *) {
+                        Toggle(isOn: $darkModeIcon) {
+                            Text("lc.settings.darkModeIcon".loc)
+                        }
                     }
+                    
+                } header: {
+                    Text("lc.settings.interface".loc)
+                } footer: {
+                    Text("lc.settings.dynamicColors.desc".loc)
                 }
+        }
+        .navigationTitle("Appearance")
+        .navigationBarTitleDisplayMode(.inline)
+    }
 
+    private var storagePage: some View {
+        Form {
                 Section {
                     if sharedModel.multiLCStatus != 2 {
                         NavigationLink {
@@ -310,7 +593,26 @@ struct LCSettingsView: View {
                         Text("lc.settings.dataManagement".loc)
                     }
                 }
-                
+                Section {
+                    Button {
+                        clearNotifications()
+                    } label: {
+                        Text("lc.settings.clearNotifications".loc)
+                    }
+                }
+        }
+        .navigationTitle("Storage & Data")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var aboutPage: some View {
+        Form {
+                Section {
+                    Text("Union combines LiveContainer, SideStore and StikDebug into one app.")
+                        .font(.subheadline)
+                } header: {
+                    Text("Union")
+                }
                 Section {
                     HStack {
                         Image("GitHub")
@@ -335,18 +637,13 @@ struct LCSettingsView: View {
                 } footer: {
                     Text("lc.settings.warning".loc)
                 }
-                
-                VStack{
-                    Text(LCUtils.getVersionInfo())
-                        .foregroundStyle(.gray)
-                        .onTapGesture(count: 5) {
-                            sharedModel.developerMode = true
-                        }
-                }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                    .background(Color(UIColor.systemGroupedBackground))
-                    .listRowInsets(EdgeInsets())
-                
+        }
+        .navigationTitle("About Union")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var developerPage: some View {
+        Form {
                 if sharedModel.developerMode {
                     Section {
                         Toggle(isOn: $injectToLCItelf) {
@@ -404,107 +701,11 @@ struct LCSettingsView: View {
                         Text("lc.settings.injectLCItselfDesc".loc)
                     }
                 }
-            }
-            .navigationBarTitle("lc.tabView.settings".loc)
-            .fileImporter(isPresented: $builtInJITPairingImporterShown, allowedContentTypes: [.propertyList, .data, .item]) { result in
-                switch result {
-                case .success(let url):
-                    do {
-                        try LCBuiltInJIT.importPairingFile(from: url)
-                        builtInJITHasPairingFile = true
-                        builtInJITStatus = ""
-                        successInfo = "Pairing file imported."
-                        successShow = true
-                    } catch {
-                        errorInfo = "Could not import the pairing file: \(error.localizedDescription)"
-                        errorShow = true
-                    }
-                case .failure(let error):
-                    errorInfo = error.localizedDescription
-                    errorShow = true
-                }
-            }
-            .alert("lc.common.error".loc, isPresented: $errorShow){
-            } message: {
-                Text(errorInfo)
-            }
-            .alert("lc.common.success".loc, isPresented: $successShow){
-            } message: {
-                Text(successInfo)
-            }
-            .alert("lc.settings.importCertificate".loc, isPresented: $certificateImportAlert.show) {
-                Button {
-                    certificateImportAlert.close(result: true)
-                } label: {
-                    Text("lc.common.ok".loc)
-                }
-
-                Button("lc.common.cancel".loc, role: .cancel) {
-                    certificateImportAlert.close(result: false)
-                }
-            } message: {
-                Text("lc.settings.importCertificateDesc".loc)
-            }
-            .alert("lc.settings.removeCertificate".loc, isPresented: $certificateRemoveAlert.show) {
-                Button(role: .destructive) {
-                    certificateRemoveAlert.close(result: true)
-                } label: {
-                    Text("lc.common.ok".loc)
-                }
-
-                Button("lc.common.cancel".loc, role: .cancel) {
-                    certificateRemoveAlert.close(result: false)
-                }
-            } message: {
-                Text("lc.settings.removeCertificateDesc".loc)
-            }
-            .alert("lc.settings.importCertFromBuiltinSideStore".loc, isPresented: $certificateImportFromBuiltInSideStoreAlert.show) {
-                Button {
-                    certificateImportFromBuiltInSideStoreAlert.close(result: true)
-                } label: {
-                    Text("lc.common.ok".loc)
-                }
-                Button("lc.common.cancel".loc, role: .cancel) {
-                    certificateImportFromBuiltInSideStoreAlert.close(result: false)
-                }
-            } message: {
-                Text("lc.settings.importCertFromBuiltinSideStoreDesc".loc)
-            }
-            .betterFileImporter(isPresented: $certificateImportFileAlert.show, types: [.p12], multiple: false, callback: { fileUrls in
-                certificateImportFileAlert.close(result: fileUrls[0])
-            }, onDismiss: {
-                certificateImportFileAlert.close(result: nil)
-            })
-            .textFieldAlert(
-                isPresented: $certificateImportPasswordAlert.show,
-                title: "lc.settings.importCertificateInputPassword".loc,
-                text: $certificateImportPasswordAlert.initVal,
-                placeholder: "",
-                action: { newText in
-                    certificateImportPasswordAlert.close(result: newText)
-                },
-                actionCancel: {_ in
-                    certificateImportPasswordAlert.close(result: nil)
-                    certificateImportPasswordAlert.show = false
-                }
-            )
         }
-        .navigationViewStyle(StackNavigationViewStyle())
-        .onAppear() {
-            if !isViewAppeared {
-                guard sharedModel.selectedTab == .settings, let link = sharedModel.deepLink else { return }
-                sharedModel.deepLink = nil
-                handleURL(url: link)
-                isViewAppeared = true
-            }
-        }
-        .onChange(of: sharedModel.deepLink) { link in
-            guard sharedModel.selectedTab == .settings, let link else { return }
-            sharedModel.deepLink = nil
-            handleURL(url: link)
-        }
+        .navigationTitle("Developer")
+        .navigationBarTitleDisplayMode(.inline)
     }
-    
+
     func openGitHub() {
         UIApplication.shared.open(URL(string: "https://github.com/LiveContainer/LiveContainer")!)
     }
@@ -637,7 +838,7 @@ struct LCSettingsView: View {
                     kSecAttrAccount as String: "signingCertificate",
                     kSecReturnData as String: true,
                     kSecMatchLimit as String: kSecMatchLimitOne,
-                    kSecAttrService as String: "com.kdt.livecontainer",
+                    kSecAttrService as String: "xyz.litnis.union",
                     kSecAttrSynchronizable as String: kSecAttrSynchronizableAny
                 ]
                 
@@ -666,7 +867,7 @@ struct LCSettingsView: View {
                     kSecAttrAccount as String: "signingCertificatePassword",
                     kSecReturnData as String: true,
                     kSecMatchLimit as String: kSecMatchLimitOne,
-                    kSecAttrService as String: "com.kdt.livecontainer",
+                    kSecAttrService as String: "xyz.litnis.union",
                     kSecAttrSynchronizable as String: kSecAttrSynchronizableAny
                 ]
                 
@@ -692,7 +893,7 @@ struct LCSettingsView: View {
             storeScheme = "sidestore"
         }
         
-        guard let url = URL(string: "\(storeScheme.lowercased())://certificate?callback_template=livecontainer%3A%2F%2Fcertificate%3Fcert%3D%24%28BASE64_CERT%29%26password%3D%24%28PASSWORD%29") else {
+        guard let url = URL(string: "\(storeScheme.lowercased())://certificate?callback_template=union%3A%2F%2Fcertificate%3Fcert%3D%24%28BASE64_CERT%29%26password%3D%24%28PASSWORD%29") else {
             errorInfo = "Failed to initialize certificate import URL."
             errorShow = true
             return

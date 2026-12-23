@@ -97,6 +97,7 @@ struct LCTabView: View {
         .task {
             closeDuplicatedWindow()
             applyBuiltInJITLaunchDefaults()
+            LCBuiltInJIT.syncPairingWithSideStore()
             checkLastLaunchError()
             checkTeamId()
             checkAndSaveBundleId()
