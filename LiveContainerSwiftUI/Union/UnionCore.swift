@@ -22,14 +22,14 @@ import Compression
 // MARK: - Libraries
 
 enum UnionLibrary {
-    private static func open(_ relativePath: String) -> UnsafeMutableRawPointer? {
+    private static func load(_ relativePath: String) -> UnsafeMutableRawPointer? {
         guard let frameworks = Bundle.main.privateFrameworksPath else { return nil }
         return dlopen((frameworks as NSString).appendingPathComponent(relativePath), RTLD_NOW | RTLD_LOCAL)
     }
 
-    static let engine = open("libUnionEngine.dylib")
-    static let device = open("libUnionPairing.dylib")
-    static let anisette = open("UnionAnisette.framework/UnionAnisette")
+    static let engine = load("libUnionEngine.dylib")
+    static let device = load("libUnionPairing.dylib")
+    static let anisette = load("UnionAnisette.framework/UnionAnisette")
 
     static func symbol<T>(_ handle: UnsafeMutableRawPointer?, _ name: String, as: T.Type) -> T? {
         guard let handle, let sym = dlsym(handle, name) else { return nil }
@@ -256,32 +256,39 @@ enum UnionOnDeviceAnisette {
     static func downloadLibraries() throws {
         if librariesReady { return }
         let apk = URL(string: "https://apps.mzstatic.com/content/android-apple-music-apk/applemusic.apk")!
+        final class Box: @unchecked Sendable {
+            var data: Data?
+            var error: Error?
+            var length = 0
+        }
         func fetch(_ range: ClosedRange<Int>) throws -> Data {
             var request = URLRequest(url: apk)
             request.setValue("bytes=\(range.lowerBound)-\(range.upperBound)", forHTTPHeaderField: "Range")
             request.timeoutInterval = 60
-            var result: Result<Data, Error> = .failure(UnionError("Download failed"))
+            let box = Box()
             let done = DispatchSemaphore(value: 0)
             URLSession.shared.dataTask(with: request) { data, response, error in
-                if let data, (response as? HTTPURLResponse)?.statusCode == 206 { result = .success(data) }
-                else { result = .failure(error ?? UnionError("Apple's server did not return the libraries.")) }
+                if let data, (response as? HTTPURLResponse)?.statusCode == 206 { box.data = data }
+                else { box.error = error ?? UnionError("Apple's server did not return the libraries.") }
                 done.signal()
             }.resume()
             done.wait()
-            return try result.get()
+            if let data = box.data { return data }
+            throw box.error ?? UnionError("Download failed")
         }
         func u16(_ d: Data, _ o: Int) -> Int { Int(d[d.startIndex + o]) | Int(d[d.startIndex + o + 1]) << 8 }
         func u32(_ d: Data, _ o: Int) -> Int { u16(d, o) | u16(d, o + 2) << 16 }
 
         // Size from a 1-byte range request.
         var head = URLRequest(url: apk); head.httpMethod = "HEAD"
-        var total = 0
+        let sizeBox = Box()
         let sem = DispatchSemaphore(value: 0)
         URLSession.shared.dataTask(with: head) { _, response, _ in
-            total = Int((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Length") ?? "") ?? 0
+            sizeBox.length = Int((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Length") ?? "") ?? 0
             sem.signal()
         }.resume()
         sem.wait()
+        let total = sizeBox.length
         guard total > 65536 else { throw UnionError("Could not reach Apple's download server.") }
 
         let tail = try fetch((total - 65536)...(total - 1))

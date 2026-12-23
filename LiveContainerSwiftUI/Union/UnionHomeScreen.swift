@@ -206,8 +206,7 @@ final class UnionHomeScreen: ObservableObject {
         let name = info["CFBundleDisplayName"] as? String ?? info["CFBundleName"] as? String ?? original
         let version = info["CFBundleShortVersionString"] as? String ?? ""
         let expires = Self.profileExpiry(in: signed)
-        if let icon = UIImage.generateIcon(forBundleURL: signed, style: .Original, hasBorder: false),
-           let png = icon.pngData() {
+        if let icon = Self.appIcon(in: signed), let png = icon.pngData() {
             try? FileManager.default.createDirectory(at: Self.iconsDir, withIntermediateDirectories: true)
             try? png.write(to: Self.iconsDir.appendingPathComponent("\(original).png"))
             icons[bundleID] = icon
@@ -243,6 +242,19 @@ final class UnionHomeScreen: ObservableObject {
         apps.append(record)
         apps.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         save()
+    }
+
+    static func appIcon(in app: URL) -> UIImage? {
+        guard let info = NSDictionary(contentsOf: app.appendingPathComponent("Info.plist")) as? [String: Any],
+              let bundle = Bundle(url: app) else { return nil }
+        let icons = info["CFBundleIcons"] as? [String: Any]
+        let primary = icons?["CFBundlePrimaryIcon"] as? [String: Any]
+        var names = primary?["CFBundleIconFiles"] as? [String] ?? []
+        if let name = primary?["CFBundleIconName"] as? String { names.append(name) }
+        for name in names.reversed() {
+            if let image = UIImage(named: name, in: bundle, compatibleWith: nil) { return image }
+        }
+        return nil
     }
 
     static func profileExpiry(in app: URL) -> Date? {
