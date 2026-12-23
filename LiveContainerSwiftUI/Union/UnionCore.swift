@@ -302,6 +302,15 @@ enum UnionOnDeviceAnisette {
     static let requiredLibraries = ["libCoreADI.so", "libstoreservicescore.so"]
     static var librariesReady: Bool {
         requiredLibraries.allSatisfy { FileManager.default.fileExists(atPath: libraries.appendingPathComponent($0).path) }
+            && hasPinnedCoreADI
+    }
+
+    /// SideStore's pinned libCoreADI.so is 2,156,064 bytes. Apple's newer one
+    /// (1,792,592 bytes, saved by 1.0.5 as a fallback) makes Apple answer 401.
+    static let pinnedCoreADISize = 2_156_064
+    static var hasPinnedCoreADI: Bool {
+        let attributes = try? FileManager.default.attributesOfItem(atPath: libraries.appendingPathComponent("libCoreADI.so").path)
+        return (attributes?[.size] as? NSNumber)?.intValue == pinnedCoreADISize
     }
 
     /// Unpacks the two libraries from zip data held in memory.
@@ -359,7 +368,7 @@ enum UnionOnDeviceAnisette {
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 120
         // The file is ~3.5 MB from one small server; retry dropped connections.
-        for attempt in 1...3 where box.data == nil {
+        for attempt in 1...5 where box.data == nil {
             if attempt > 1 { UnionLog.add("Pinned libraries: retry \(attempt)"); Thread.sleep(forTimeInterval: 2) }
             URLSession.shared.dataTask(with: request) { data, response, error in
                 if let data, (response as? HTTPURLResponse)?.statusCode == 200 { box.data = data } else { box.error = error }
@@ -380,6 +389,14 @@ enum UnionOnDeviceAnisette {
     /// Apple's own Android Apple Music package as a fallback.
     static func downloadLibraries() throws {
         if librariesReady { return }
+        if FileManager.default.fileExists(atPath: libraries.path) {
+            // Apple's newer libraries (saved as a fallback by 1.0.5) always get
+            // HTTP 401 from Apple: replace them, and set up a new identity.
+            UnionLog.add("Replacing the saved anisette libraries with the pinned ones")
+            try? FileManager.default.removeItem(at: libraries)
+            reset()
+            UserDefaults.standard.removeObject(forKey: "UnionAnisetteIdentifier")
+        }
         try FileManager.default.createDirectory(at: libraries, withIntermediateDirectories: true)
         do {
             UnionLog.add("Downloading the pinned anisette libraries from \(pinnedLibrariesURL.host ?? "")")
@@ -389,11 +406,11 @@ enum UnionOnDeviceAnisette {
                 try data.write(to: libraries.appendingPathComponent(name), options: .atomic)
                 UnionLog.add("Saved \(name) (\(data.count) bytes, pinned)")
             }
-            return
         } catch {
-            UnionLog.add("Pinned libraries failed (\(error.localizedDescription)); using Apple's package")
+            // Apple's own newer libraries are not used: Apple rejects them (401).
+            UnionLog.add("Pinned libraries failed: \(error.localizedDescription)")
+            throw UnionError("Couldn't download the anisette libraries (\(error.localizedDescription)). Try again, ideally on Wi-Fi.")
         }
-        try downloadApkLibraries()
     }
 
     /// Downloads only Apple's two ADI libraries out of Apple's own Android

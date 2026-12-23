@@ -10,7 +10,8 @@ let package = Package(
         .library(name: "UnionAnisette", type: .dynamic, targets: ["UnionAnisette"])
     ],
     dependencies: [
-        .package(url: "https://github.com/mahee96/AnisetteKit.git", revision: "db8b41022697b6c19be8a5f01a1ce834145a2a26")
+        // A copy of AnisetteKit with one fix (see AnisetteKit/UNION-CHANGES.md).
+        .package(path: "AnisetteKit")
     ],
     targets: [
         .target(name: "UnionAnisette", dependencies: ["AnisetteKit"], swiftSettings: [.swiftLanguageMode(.v5)])
