@@ -6,7 +6,7 @@
 # Usage: .github/build_union_anisette.sh <path/to/LiveContainer.app>
 set -uo pipefail
 
-APP="$1"
+APP="$(cd "$1" && pwd)"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DD="$(mktemp -d)"
 

@@ -5,7 +5,7 @@
 # Usage: .github/build_union_engine.sh <path/to/LiveContainer.app>
 set -euo pipefail
 
-APP="$1"
+APP="$(cd "$1" && pwd)"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 # Use rustup's toolchain (needed to add the iOS target), installing it if missing.
