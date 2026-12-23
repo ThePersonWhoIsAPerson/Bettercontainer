@@ -115,6 +115,10 @@ struct LCTabView: View {
     }
     
     func dispatchURL(url: URL) {
+        if url.host?.lowercased() == "enable-jit" {
+            enableJITFromURL(url)
+            return
+        }
         repeat {
             if url.isFileURL {
                 sharedModel.selectedTab = .apps
@@ -145,6 +149,49 @@ struct LCTabView: View {
         sharedModel.deepLink = url
     }
     
+    /// A guest app running as a LiveProcess asked for JIT (it opened
+    /// stikdebug://enable-jit, which the guest hooks forward here).
+    func enableJITFromURL(_ url: URL) {
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        guard let pidStr = items.first(where: { $0.name == "pid" })?.value, let pid = Int32(pidStr), pid > 0 else {
+            return
+        }
+        let script = items.first(where: { $0.name == "script-data" })?.value
+        guard LCBuiltInJIT.isSelected else {
+            errorInfo = "An app asked for JIT. Select Built-in StikJIT in Settings → JIT so LiveContainer can enable it automatically."
+            errorShow = true
+            return
+        }
+        // "Launch with JIT" may already have attached: nothing to do then.
+        if Self.isProcessDebugged(pid) {
+            return
+        }
+        Task {
+            do {
+                try await LCBuiltInJIT.ensureDeviceReachable { message in
+                    NSLog("[Built-in StikJIT] %@", message)
+                }
+                try await LCBuiltInJIT.enable(pid: pid, scriptBase64: script) { message in
+                    NSLog("[Built-in StikJIT] %@", message)
+                }
+            } catch {
+                await MainActor.run {
+                    errorInfo = "Built-in StikJIT could not enable JIT: \(error.localizedDescription)"
+                    errorShow = true
+                }
+            }
+        }
+    }
+
+    private typealias CsopsFn = @convention(c) (pid_t, UInt32, UnsafeMutableRawPointer?, Int) -> Int32
+    static func isProcessDebugged(_ pid: Int32) -> Bool {
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "csops") else { return false }
+        let csops = unsafeBitCast(sym, to: CsopsFn.self)
+        var flags: UInt32 = 0
+        guard csops(pid, 0 /* CS_OPS_STATUS */, &flags, MemoryLayout<UInt32>.size) == 0 else { return false }
+        return flags & 0x10000000 /* CS_DEBUGGED */ != 0
+    }
+
     func closeDuplicatedWindow() {
         if let session = sceneDelegate.window?.windowScene?.session, DataManager.shared.model.mainWindowOpened {
             UIApplication.shared.requestSceneSessionDestruction(session, options: nil) { e in

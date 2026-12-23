@@ -42,6 +42,52 @@ static void UIKitGuestHooksInit() {
     }
 }
 
+
+// Andarium and other JIT apps ask StikDebug for JIT with
+// stikdebug://enable-jit?pid=<pid>[&script-data=<base64>]. Built-in StikJIT
+// lives in the LiveContainer host app, so forward the request there.
+// Returns YES if the URL was a StikDebug JIT request (handled here).
+static BOOL LCForwardStikDebugJITRequest(NSURL *url, void (^completion)(BOOL)) {
+    if(![url.scheme.lowercaseString isEqualToString:@"stikdebug"] || ![url.host.lowercaseString isEqualToString:@"enable-jit"]) {
+        return NO;
+    }
+    NSURLComponents *comp = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    NSString *scriptData = nil;
+    for(NSURLQueryItem *item in comp.queryItems) {
+        if([item.name isEqualToString:@"script-data"]) scriptData = item.value;
+    }
+    if(!NSUserDefaults.isLiveProcess) {
+        // The app runs inside LiveContainer's own process, which can't attach a
+        // debugger to itself. Tell the user how to launch it so JIT works.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIWindow *window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"LiveContainer" message:@"This app asked for JIT. To enable it automatically, close the app, then in LiveContainer long-press it, open its settings, turn on \"Launch with JIT\" and open it again." preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+                window.windowScene = nil;
+            }]];
+            window.rootViewController = [UIViewController new];
+            window.windowLevel = UIApplication.sharedApplication.windows.lastObject.windowLevel + 1;
+            window.windowScene = (id)UIApplication.sharedApplication.connectedScenes.anyObject;
+            [window makeKeyAndVisible];
+            [window.rootViewController presentViewController:alert animated:YES completion:nil];
+        });
+        if(completion) completion(NO);
+        return YES;
+    }
+    NSURLComponents *fwd = [NSURLComponents new];
+    fwd.scheme = NSUserDefaults.lcAppUrlScheme ?: @"livecontainer";
+    fwd.host = @"enable-jit";
+    NSMutableArray *items = [NSMutableArray arrayWithObject:[NSURLQueryItem queryItemWithName:@"pid" value:[NSString stringWithFormat:@"%d", getpid()]]];
+    if(scriptData.length) [items addObject:[NSURLQueryItem queryItemWithName:@"script-data" value:scriptData]];
+    fwd.queryItems = items;
+    [UIApplication.sharedApplication openURL:fwd.URL options:@{} completionHandler:completion];
+    return YES;
+}
+
+static BOOL LCIsStikDebugURL(NSURL *url) {
+    return [url.scheme.lowercaseString isEqualToString:@"stikdebug"];
+}
+
 NSString* findDefaultContainerWithBundleId(NSString* bundleId) {
     // find app's default container
     NSString *appGroupPath = [NSUserDefaults lcAppGroupPath];
@@ -613,6 +659,9 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 }
 
 - (void)hook_openURL:(NSURL *)url options:(NSDictionary<NSString *,id> *)options completionHandler:(void (^)(_Bool))completion {
+    if(LCForwardStikDebugJITRequest(url, completion)) {
+        return;
+    }
     if(NSUserDefaults.isSideStore && ![url.scheme isEqualToString:@"livecontainer"]) {
         [self hook_openURL:url options:options completionHandler:completion];
         return;
@@ -632,7 +681,7 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
     }
 }
 - (BOOL)hook_canOpenURL:(NSURL *) url {
-    return canAppOpenItself(url) || shouldRedirectOpenURLToHost(url) || [self hook_canOpenURL:url];
+    return LCIsStikDebugURL(url) || canAppOpenItself(url) || shouldRedirectOpenURLToHost(url) || [self hook_canOpenURL:url];
 }
 
 - (void)hook_setDelegate:(id<UIApplicationDelegate>)delegate {
@@ -699,6 +748,9 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 }
 
 - (void)hook_openURL:(NSURL *)url options:(UISceneOpenExternalURLOptions *)options completionHandler:(void (^)(BOOL success))completion {
+    if(LCForwardStikDebugJITRequest(url, completion)) {
+        return;
+    }
     BOOL openSelf = canAppOpenItself(url);
     BOOL redirectToHost = shouldRedirectOpenURLToHost(url);
     if(openSelf || redirectToHost) {
