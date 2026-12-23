@@ -74,6 +74,7 @@ private struct AltStoreSourceAppResponse: Decodable {
     let iconURL: String?
     let tintColor: String?
     let screenshotURLs: [String]?
+    let screenshots: AltStoreScreenshotsResponse?
     let versions: [AltStoreSourceAppVersionResponse]?
     
     enum CodingKeys: String, CodingKey {
@@ -90,7 +91,40 @@ private struct AltStoreSourceAppResponse: Decodable {
         case iconURL
         case tintColor
         case screenshotURLs
+        case screenshots
         case versions
+    }
+}
+
+/// AltStore source v2 "screenshots": a list of URL strings or
+/// {imageURL, width, height} objects, or a dictionary of such lists keyed by
+/// device ("iphone", "ipad"). Anything else decodes to no screenshots.
+private struct AltStoreScreenshotsResponse: Decodable {
+    let urls: [String]
+
+    private struct Item: Decodable {
+        let url: String?
+        private enum Keys: String, CodingKey { case imageURL }
+        init(from decoder: Decoder) throws {
+            if let string = try? decoder.singleValueContainer().decode(String.self) {
+                url = string
+            } else if let keyed = try? decoder.container(keyedBy: Keys.self) {
+                url = try? keyed.decode(String.self, forKey: .imageURL)
+            } else {
+                url = nil
+            }
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let list = try? container.decode([Item].self) {
+            urls = list.compactMap { $0.url }
+        } else if let byDevice = try? container.decode([String: [Item]].self) {
+            urls = (byDevice["iphone"] ?? byDevice.values.first ?? []).compactMap { $0.url }
+        } else {
+            urls = []
+        }
     }
 }
 
@@ -114,6 +148,9 @@ private struct AltStoreSourceAppVersionResponse: Decodable {
 
 @MainActor
 final class AltStoreSourcesViewModel: ObservableObject {
+    /// One copy shared by the Sources and Browse tabs.
+    static let shared = AltStoreSourcesViewModel()
+
     struct SourceItem: Identifiable, Hashable {
         let id: URL
         let url: URL
@@ -385,7 +422,7 @@ enum AltStoreSourceLoader {
             description: response.localizedDescription ?? response.versionDescription,
             iconURL: url(for: response.iconURL, baseURL: baseURL),
             tintColor: color(from: response.tintColor ?? fallbackTint),
-            screenshots: (response.screenshotURLs ?? []).compactMap { url(for: $0, baseURL: baseURL) },
+            screenshots: (response.screenshotURLs ?? response.screenshots?.urls ?? []).compactMap { url(for: $0, baseURL: baseURL) },
             versions: versions,
             latestVersion: latest,
             isBeta: response.beta ?? false
@@ -484,7 +521,7 @@ private extension Color {
 }
 
 struct LCSourcesView: View {
-    @StateObject private var viewModel = AltStoreSourcesViewModel()
+    @ObservedObject private var viewModel = AltStoreSourcesViewModel.shared
     @State private var errorMessage: String?
     @State private var sourcePendingRemoval: AltStoreSourcesViewModel.SourceItem?
     @ObservedObject public var searchContext: SearchContext = SearchContext()
@@ -1059,7 +1096,7 @@ private struct LCSourceAppBanner: View {
     }
 }
 
-private struct SourceIconView: View {
+struct SourceIconView: View {
     let url: URL?
     
     var body: some View {

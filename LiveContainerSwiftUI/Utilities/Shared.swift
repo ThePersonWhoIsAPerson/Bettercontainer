@@ -306,6 +306,7 @@ extension NSNotification {
 
 public enum LCTabIdentifier: Hashable {
     case sources
+    case browse
     case apps
     case tweaks
     case settings

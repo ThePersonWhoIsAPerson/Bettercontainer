@@ -29,6 +29,11 @@ struct LCTabView: View {
                         Label("lc.tabView.sources".loc, systemImage: "books.vertical")
                     }
                     .tag(LCTabIdentifier.sources)
+                LCBrowseView()
+                    .tabItem {
+                        Label("Browse", systemImage: "bag.fill")
+                    }
+                    .tag(LCTabIdentifier.browse)
             }
             LCAppListView()
                 .tabItem {
