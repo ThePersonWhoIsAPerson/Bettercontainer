@@ -1,0 +1,79 @@
+//
+//  UnionCompatibility.swift
+//  LiveContainerSwiftUI
+//
+//  Apps shared as .tipa are often made for special iOS permissions that a
+//  normally signed app can't have. Union reads what the app asks for before
+//  installing it and says which features won't work.
+//
+
+import Foundation
+
+struct UnionCompatibility {
+    /// Features the app asks for that can't work in Union.
+    var unavailable: [String] = []
+    /// The app asks to create code while it runs (JIT), which Union can turn on.
+    var wantsJIT = false
+
+    var needsWarning: Bool { !unavailable.isEmpty }
+
+    var message: String {
+        var text = "This app asks for special iOS permissions that Union can't give it. These features won't work, and the app may close by itself:\n\n"
+        text += unavailable.map { "• \($0)" }.joined(separator: "\n")
+        if wantsJIT {
+            text += "\n\nIt also asks for JIT. You can turn that on in the app's settings after installing."
+        }
+        return text
+    }
+
+    /// Reads the permissions in the app's own signature. Call this before the
+    /// app is patched and signed again. An unsigned app reports nothing.
+    static func check(app: URL) -> UnionCompatibility {
+        guard let info = NSDictionary(contentsOf: app.appendingPathComponent("Info.plist")),
+              let name = info["CFBundleExecutable"] as? String, !name.isEmpty else {
+            return UnionCompatibility()
+        }
+        let executable = app.appendingPathComponent(name)
+        guard FileManager.default.isReadableFile(atPath: executable.path),
+              let xml = getExecutableEntitlementXML(executable.path),
+              let data = xml.data(using: .utf8),
+              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+              let entitlements = plist as? [String: Any] else {
+            return UnionCompatibility()
+        }
+        return check(entitlements: entitlements)
+    }
+
+    static func check(entitlements: [String: Any]) -> UnionCompatibility {
+        var result = UnionCompatibility()
+
+        // A permission set to false isn't asked for.
+        let asked = Set(entitlements.filter { ($0.value as? Bool) != false }.keys)
+        func asks(_ names: [String], prefixes: [String] = []) -> Bool {
+            asked.contains { key in
+                names.contains(key) || prefixes.contains { key.hasPrefix($0) }
+            }
+        }
+
+        // For this one, false is what asks to run without a container.
+        let noContainer = (entitlements["com.apple.private.security.container-required"] as? Bool) == false
+        if noContainer || asks(["com.apple.private.security.no-sandbox", "com.apple.private.security.no-container"],
+                               prefixes: ["com.apple.private.security.storage.", "com.apple.security.exception.files."]) {
+            result.unavailable.append("Opening files outside the app")
+        }
+        if asks(["platform-application", "com.apple.private.persona-mgmt"]) {
+            result.unavailable.append("Running as a system app")
+        }
+        if asks([], prefixes: ["com.apple.private.mobileinstall", "com.apple.private.coreservices.can"]) {
+            result.unavailable.append("Installing or managing other apps")
+        }
+        if asks(["task_for_pid-allow", "com.apple.system-task-ports"], prefixes: ["com.apple.system-task-ports."]) {
+            result.unavailable.append("Reading or changing other running apps")
+        }
+        if asks([], prefixes: ["com.apple.private.tcc."]) {
+            result.unavailable.append("Using private data without asking you first")
+        }
+        result.wantsJIT = asks(["dynamic-codesigning"])
+        return result
+    }
+}

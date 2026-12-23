@@ -62,6 +62,8 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     @StateObject private var jitAlert = YesNoHelper()
     
     @StateObject private var runWhenMultitaskAlert = YesNoHelper()
+    @StateObject private var compatibilityAlert = YesNoHelper()
+    @State private var compatibilityMessage = ""
     
     @StateObject private var generatedIconStyleSelector = AlertHelper<GeneratedIconStyle>()
     
@@ -316,6 +318,16 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             })
         } message: {
             Text("lc.appList.installReplaceTip".loc)
+        }
+        .alert("Some Features Won't Work", isPresented: $compatibilityAlert.show) {
+            Button("Install Anyway") {
+                compatibilityAlert.close(result: true)
+            }
+            Button("lc.common.cancel".loc, role: .cancel) {
+                compatibilityAlert.close(result: false)
+            }
+        } message: {
+            Text(compatibilityMessage)
         }
         .alert("lc.webView.runApp".loc, isPresented: $runWhenMultitaskAlert.show) {
             Button(role: .destructive) {
@@ -625,6 +637,19 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         
         guard let newAppInfo = LCAppInfo(bundlePath: appFolderPath.path) else {
             throw "lc.appList.infoPlistCannotReadError".loc
+        }
+
+        // Union: say which features won't work before installing.
+        let compatibility = UnionCompatibility.check(app: appFolderPath)
+        if compatibility.needsWarning {
+            compatibilityMessage = compatibility.message
+            guard await compatibilityAlert.open() == true else {
+                self.installprogressVisible = false
+                try fm.removeItem(at: payloadPath)
+                return
+            }
+            // Let this alert close, or the replace alert may not open.
+            try await Task.sleep(nanoseconds: 600_000_000)
         }
 
         var appRelativePath = "\(newAppInfo.bundleIdentifier()!.sanitizeNonACSII()).app"
