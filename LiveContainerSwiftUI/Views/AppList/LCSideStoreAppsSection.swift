@@ -190,7 +190,7 @@ struct LCSideStoreAppsSection: View {
                 line
             }
             HStack {
-                Text("Installed with SideStore")
+                Text("Home Screen Apps")
                     .font(.system(.title3).bold())
                 Spacer()
                 if refresher.isRefreshing {
@@ -207,9 +207,9 @@ struct LCSideStoreAppsSection: View {
                     .padding(.trailing, 6)
                 }
                 Button {
-                    openSideStore()
+                    withAnimation { DataManager.shared.model.selectedTab = .browse }
                 } label: {
-                    Label("SideStore", systemImage: "arrow.up.forward.app")
+                    Label("Get Apps", systemImage: "bag")
                         .font(.system(size: 14, weight: .semibold))
                 }
             }

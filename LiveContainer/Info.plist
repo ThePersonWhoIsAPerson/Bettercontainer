@@ -46,7 +46,7 @@
 			<string>xyz.litnis.union.urlscheme</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>livecontainer</string>
+				<string>union</string>
 			</array>
 		</dict>
 	</array>
@@ -74,9 +74,9 @@
 	<key>LSApplicationQueriesSchemes</key>
 	<array>
 		<string>sidestore</string>
-		<string>livecontainer</string>
-		<string>livecontainer2</string>
-		<string>livecontainer3</string>
+		<string>union</string>
+		<string>union2</string>
+		<string>union3</string>
 	</array>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>

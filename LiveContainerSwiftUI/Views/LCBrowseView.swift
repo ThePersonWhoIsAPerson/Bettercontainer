@@ -20,6 +20,8 @@ enum LCBrowseAppState: Equatable {
     case notInstalled
     case installed
     case updateAvailable
+    /// Installed on the Home Screen by Union's built-in SideStore.
+    case onHomeScreen
 }
 
 // MARK: - Shared helpers
@@ -36,9 +38,19 @@ enum LCBrowseActions {
         return nil
     }
 
+    static func homeScreenApp(bundleId: String) -> SideStoreInstalledApp? {
+        SideStoreAppsModel.shared.apps.first { $0.bundleIdentifier == bundleId }
+    }
+
+    /// Home Screen installs go through the built-in SideStore, which is not
+    /// available in a second copy of Union.
+    static func canInstallToHomeScreen(in model: SharedModel) -> Bool {
+        model.multiLCStatus != 2
+    }
+
     static func state(for app: AltStoreSourceApp, in model: SharedModel) -> LCBrowseAppState {
         guard let installed = installedApp(bundleId: app.bundleIdentifier, in: model) else {
-            return .notInstalled
+            return homeScreenApp(bundleId: app.bundleIdentifier) != nil ? .onHomeScreen : .notInstalled
         }
         if let latest = app.latestVersion?.version,
            let current = installed.appInfo.version(),
@@ -55,6 +67,22 @@ enum LCBrowseActions {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             NotificationCenter.default.post(name: NSNotification.InstallAppNotification, object: ["url": url])
         }
+    }
+
+    /// Hands the IPA to the built-in SideStore, which signs it with the
+    /// Apple Account and installs it on the Home Screen.
+    static func installToHomeScreen(_ url: URL) {
+        var components = URLComponents()
+        components.scheme = "sidestore"
+        components.host = "install"
+        components.queryItems = [URLQueryItem(name: "url", value: url.absoluteString)]
+        guard let link = components.url?.absoluteString else { return }
+        LCUtils.openSideStore(urlStr: link)
+    }
+
+    static func openHomeScreenApp(bundleId: String) {
+        guard let url = homeScreenApp(bundleId: bundleId)?.openURL else { return }
+        UIApplication.shared.open(url)
     }
 
     static func open(bundleId: String, in model: SharedModel) {
@@ -95,7 +123,9 @@ struct LCBrowseGetButton: View {
     let tint: Color
     var large = false
     @EnvironmentObject private var sharedModel: SharedModel
+    @ObservedObject private var homeScreenApps = SideStoreAppsModel.shared
     @State private var missingDownload = false
+    @State private var choosingDestination = false
 
     private var state: LCBrowseAppState {
         LCBrowseActions.state(for: entry.app, in: sharedModel)
@@ -104,8 +134,20 @@ struct LCBrowseGetButton: View {
     private var title: String {
         switch state {
         case .notInstalled: return "Get"
-        case .installed: return "Open"
+        case .installed, .onHomeScreen: return "Open"
         case .updateAvailable: return "Update"
+        }
+    }
+
+    private func get() {
+        guard entry.app.latestVersion?.downloadURL != nil else {
+            missingDownload = true
+            return
+        }
+        if state == .notInstalled, LCBrowseActions.canInstallToHomeScreen(in: sharedModel) {
+            choosingDestination = true
+        } else if let url = entry.app.latestVersion?.downloadURL {
+            LCBrowseActions.install(url)
         }
     }
 
@@ -114,12 +156,10 @@ struct LCBrowseGetButton: View {
             switch state {
             case .installed:
                 LCBrowseActions.open(bundleId: entry.app.bundleIdentifier, in: sharedModel)
+            case .onHomeScreen:
+                LCBrowseActions.openHomeScreenApp(bundleId: entry.app.bundleIdentifier)
             case .notInstalled, .updateAvailable:
-                if let url = entry.app.latestVersion?.downloadURL {
-                    LCBrowseActions.install(url)
-                } else {
-                    missingDownload = true
-                }
+                get()
             }
         } label: {
             // App Store style: grey pill with tinted text in lists,
@@ -133,6 +173,17 @@ struct LCBrowseGetButton: View {
                 .background(Capsule().fill(large ? tint : Color(.tertiarySystemFill)))
         }
         .buttonStyle(BasicButtonStyle())
+        .confirmationDialog("Get \(entry.app.name)", isPresented: $choosingDestination, titleVisibility: .visible) {
+            Button("Install in Union") {
+                if let url = entry.app.latestVersion?.downloadURL { LCBrowseActions.install(url) }
+            }
+            Button("Add to Home Screen") {
+                if let url = entry.app.latestVersion?.downloadURL { LCBrowseActions.installToHomeScreen(url) }
+            }
+            Button("lc.common.cancel".loc, role: .cancel) {}
+        } message: {
+            Text("In Union: runs inside Union, never expires and doesn't use an app slot.\nHome Screen: signed with your Apple Account; uses one of your 3 app slots and is refreshed by Union every 7 days.")
+        }
         .alert("lc.common.error".loc, isPresented: $missingDownload) {
             Button("lc.common.ok".loc, role: .cancel) {}
         } message: {
