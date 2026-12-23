@@ -202,7 +202,12 @@ fn describe(report: &Report) -> String {
         .filter(|l| !l.is_empty() && !l.starts_with("at ") && !l.contains(".rs:"))
         .collect();
     lines.dedup();
-    lines.truncate(4);
+    // Keep the outermost line and the innermost details (where the cause is).
+    if lines.len() > 5 {
+        let tail = lines.split_off(lines.len() - 4);
+        lines.truncate(1);
+        lines.extend(tail);
+    }
     lines.join(" — ")
 }
 
@@ -385,8 +390,16 @@ pub extern "C" fn ue_login(
                 RemoteV3AnisetteProvider::default_provider()?
                     .set_url(url.trim_end_matches('/'))
                     .set_client_info_override(Some(legacy_client_info()))
-                    // New folder: state provisioned with 1.0.3's client info is not reused.
-                    .set_storage(Box::new(FsStorage::new(storage_dir.join("anisette-v2")))),
+                    // One identity per server (a server can't read another's), in a
+                    // new folder so 1.0.3's state is not reused.
+                    .set_storage(Box::new(FsStorage::new(
+                        storage_dir.join("anisette-v2").join(
+                            url.trim_start_matches("https://").trim_start_matches("http://")
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '_' })
+                                .collect::<String>(),
+                        ),
+                    ))),
             ),
             None => builder.anisette_provider(OnDeviceAnisette),
         };

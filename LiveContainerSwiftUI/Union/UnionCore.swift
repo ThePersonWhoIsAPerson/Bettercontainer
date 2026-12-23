@@ -286,7 +286,8 @@ enum UnionOnDeviceAnisette {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Union/Anisette", isDirectory: true)
     }
-    static var libraries: URL { root.appendingPathComponent("lib", isDirectory: true) }
+    /// "lib-pinned": 1.0.4 saved Apple's newer libraries in "lib"; they are not reused.
+    static var libraries: URL { root.appendingPathComponent("lib-pinned", isDirectory: true) }
     static var provisioning: URL { root.appendingPathComponent("provisioning", isDirectory: true) }
 
     /// A stable identifier for this install (lowercase on the wire).
@@ -303,11 +304,96 @@ enum UnionOnDeviceAnisette {
         requiredLibraries.allSatisfy { FileManager.default.fileExists(atPath: libraries.appendingPathComponent($0).path) }
     }
 
-    /// Downloads only Apple's two ADI libraries out of Apple's own Android
-    /// Apple Music package (about 2.3 MB, using range requests).
+    /// Unpacks the two libraries from zip data held in memory.
+    private static func unzipLibraries(_ zip: Data) throws -> [String: Data] {
+        func u16(_ o: Int) -> Int { Int(zip[zip.startIndex + o]) | Int(zip[zip.startIndex + o + 1]) << 8 }
+        func u32(_ o: Int) -> Int { u16(o) | u16(o + 2) << 16 }
+        guard let eocdRange = zip.range(of: Data([0x50, 0x4b, 0x05, 0x06]), options: .backwards) else {
+            throw UnionError("The anisette library package is damaged.")
+        }
+        let e = eocdRange.lowerBound - zip.startIndex
+        let count = u16(e + 10), cdOffset = u32(e + 16)
+        var p = cdOffset
+        var found: [String: Data] = [:]
+        for _ in 0..<count {
+            guard p + 46 <= zip.count, u32(p) == 0x02014b50 else { break }
+            let method = u16(p + 10), compressed = u32(p + 20), size = u32(p + 24)
+            let nameLength = u16(p + 28), extra = u16(p + 30), comment = u16(p + 32), offset = u32(p + 42)
+            let name = String(decoding: zip[(zip.startIndex + p + 46)..<(zip.startIndex + p + 46 + nameLength)], as: UTF8.self)
+            p += 46 + nameLength + extra + comment
+            let file = String(name.split(separator: "/").last ?? "")
+            guard !name.hasPrefix("__MACOSX"), requiredLibraries.contains(file) else { continue }
+            let start = offset + 30 + u16(offset + 26) + u16(offset + 28)
+            let payload = zip[(zip.startIndex + start)..<(zip.startIndex + start + compressed)]
+            found[file] = try inflate(payload, method: method, size: size, name: file)
+        }
+        return found
+    }
+
+    private static func inflate(_ data: Data, method: Int, size: Int, name: String) throws -> Data {
+        if method == 0 { return Data(data) }
+        guard method == 8 else { throw UnionError("\(name) uses an unknown compression.") }
+        var buffer = Data(count: size)
+        let written = buffer.withUnsafeMutableBytes { dst in
+            data.withUnsafeBytes { src in
+                compression_decode_buffer(dst.bindMemory(to: UInt8.self).baseAddress!, size,
+                                          src.bindMemory(to: UInt8.self).baseAddress!, data.count,
+                                          nil, COMPRESSION_ZLIB)
+            }
+        }
+        guard written == size else { throw UnionError("Could not unpack \(name).") }
+        return buffer
+    }
+
+    /// SideStore's pinned copy of the ADI libraries (the version AnisetteKit is
+    /// made for). Apple's current Android libraries make data that Apple's
+    /// provisioning answers with HTTP 401.
+    static let pinnedLibrariesURL = URL(string: "https://zzz.haus/oda.json")!
+
+    private static func downloadPinnedLibraries() throws -> [String: Data] {
+        final class Box: @unchecked Sendable { var data: Data?; var error: Error? }
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        var request = URLRequest(url: pinnedLibrariesURL)
+        request.timeoutInterval = 60
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            if let data, (response as? HTTPURLResponse)?.statusCode == 200 { box.data = data } else { box.error = error }
+            done.signal()
+        }.resume()
+        done.wait()
+        guard let data = box.data,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let payload = (json["l"] ?? json["payload"] ?? json["data"]) as? String,
+              let zip = Data(base64Encoded: payload, options: .ignoreUnknownCharacters) else {
+            throw box.error ?? UnionError("The pinned anisette libraries could not be read.")
+        }
+        return try unzipLibraries(zip)
+    }
+
+    /// Downloads the two ADI libraries: SideStore's pinned copy first, then
+    /// Apple's own Android Apple Music package as a fallback.
     static func downloadLibraries() throws {
         if librariesReady { return }
-        UnionLog.add("Downloading Apple's anisette libraries")
+        try FileManager.default.createDirectory(at: libraries, withIntermediateDirectories: true)
+        do {
+            UnionLog.add("Downloading the pinned anisette libraries from \(pinnedLibrariesURL.host ?? "")")
+            let files = try downloadPinnedLibraries()
+            guard requiredLibraries.allSatisfy({ files[$0] != nil }) else { throw UnionError("The pinned package is missing a library.") }
+            for (name, data) in files {
+                try data.write(to: libraries.appendingPathComponent(name), options: .atomic)
+                UnionLog.add("Saved \(name) (\(data.count) bytes, pinned)")
+            }
+            return
+        } catch {
+            UnionLog.add("Pinned libraries failed (\(error.localizedDescription)); using Apple's package")
+        }
+        try downloadApkLibraries()
+    }
+
+    /// Downloads only Apple's two ADI libraries out of Apple's own Android
+    /// Apple Music package (about 2.3 MB, using range requests).
+    private static func downloadApkLibraries() throws {
         let apk = URL(string: "https://apps.mzstatic.com/content/android-apple-music-apk/applemusic.apk")!
         final class Box: @unchecked Sendable {
             var data: Data?
@@ -605,6 +691,8 @@ final class UnionAccount: ObservableObject {
         let machine = "Union"
         try? FileManager.default.createDirectory(at: Self.storageDirectory, withIntermediateDirectories: true)
         var result: [String: Any] = [:]
+        var firstError: String?
+        var tried: [String] = []
         for anisette in servers {
             UnionLog.add("Signing in as \(email) with anisette: \(anisette ?? "on-device")")
             result = await withCheckedContinuation { continuation in
@@ -627,11 +715,15 @@ final class UnionAccount: ObservableObject {
             if result["ok"] as? Bool == true { break }
             let message = result["error"] as? String ?? ""
             UnionLog.add("Sign-in failed: \(message)")
+            if firstError == nil { firstError = message }
+            tried.append(anisette.flatMap { URL(string: $0)?.host } ?? "on-device")
             let anisetteProblem = ["-29004", "-20970", "-22410", "anisette", "Anisette"].contains { message.contains($0) }
             if !anisetteProblem { break }
         }
         guard result["ok"] as? Bool == true else {
-            let message = result["error"] as? String ?? "Sign-in failed."
+            // The first (chosen) server's error is the useful one.
+            var message = firstError ?? (result["error"] as? String ?? "Sign-in failed.")
+            if tried.count > 1 { message += " (also tried: \(tried.dropFirst().joined(separator: ", ")))" }
             state = .failed(message)
             throw UnionError(message)
         }
