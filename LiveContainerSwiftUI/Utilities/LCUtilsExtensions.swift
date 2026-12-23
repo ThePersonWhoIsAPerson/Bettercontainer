@@ -795,40 +795,23 @@ enum LCBuiltInJIT {
     }
 
     /// Reachability check, `enable`, then mobile data back on if it was turned off.
-    static func enableReachable(pid: Int32, scriptBase64: String?, log: @escaping (String) -> Void) async throws {
-        let lines = JITLogLines()
+    static func enableReachable(pid: Int32, scriptBase64: String?, logName: String? = nil, log: @escaping (String) -> Void) async throws {
+        let jitLog = LCJITLog.continueLogNamed(logName ?? "", title: "LiveContainer")
         let logged: (String) -> Void = { message in
-            lines.add(message)
+            jitLog.add(message)
             log(message)
         }
-        logged("Request for pid \(pid) from LiveContainer (multitask app).")
+        logged("Request for pid \(pid) (script: \(scriptBase64?.isEmpty == false ? "custom" : "universal")).")
         var turnedDataOff = false
         do {
             turnedDataOff = try await ensureDeviceReachable(log: logged)
             try await enable(pid: pid, scriptBase64: scriptBase64, log: logged)
         } catch {
             if turnedDataOff { await restoreCellular(log: logged) }
-            logged("Result: \(error.localizedDescription)")
-            if LCSharedUtils.saveJITLog(lines.all, succeeded: false) != nil {
-                throw "\(error.localizedDescription)\n\nA log was saved in Settings → JIT → JIT Logs."
-            }
-            throw error
+            throw jitLog.finishWithError(error.localizedDescription) ?? error.localizedDescription
         }
         if turnedDataOff { await restoreCellular(log: logged) }
-        logged("Result: JIT enabled")
-        _ = LCSharedUtils.saveJITLog(lines.all, succeeded: true)
-    }
-
-    private final class JITLogLines: @unchecked Sendable {
-        private let lock = NSLock()
-        private var lines: [String] = []
-        func add(_ line: String) {
-            lock.lock(); lines.append("\(LCSharedUtils.jitLogTimestamp()) \(line)"); lock.unlock()
-        }
-        var all: [String] {
-            lock.lock(); defer { lock.unlock() }
-            return lines
-        }
+        _ = jitLog.finishWithError(nil)
     }
 
     /// Attaches to `pid` and enables JIT. Where TXM is present the call keeps

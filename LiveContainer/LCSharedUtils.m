@@ -451,7 +451,7 @@ static BOOL LCJITRequestRunning = NO;          // one request at a time (guarded
 static volatile BOOL LCJITHelperExited = NO;   // the helper process ended (normally or not)
 
 // One JIT attempt's log. Only the request's background thread appends to it.
-#define JLOG(log, fmt, ...) [(log) addObject:[NSString stringWithFormat:@"%@ %@", [LCSharedUtils jitLogTimestamp], [NSString stringWithFormat:(fmt), ##__VA_ARGS__]]]
+#define JLOG(log, fmt, ...) [(log) add:[NSString stringWithFormat:(fmt), ##__VA_ARGS__]]
 
 static BOOL LCJITIsDebugged(pid_t pid) {
     uint32_t flags = 0;
@@ -649,7 +649,7 @@ static NSString *LCJITStartHelper(pid_t pid, NSString *script, NSString *pairing
     return ok ? nil : @"The JIT helper process failed to start.";
 }
 
-static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunShortcuts, BOOL *dataIsOff, NSMutableArray<NSString *> *log) {
+static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunShortcuts, BOOL *dataIsOff, LCJITLog *log) {
     JLOG(log, @"Request for pid %d (script: %@, can run shortcuts: %@, data already off: %@)", pid, script.length ? @"custom" : @"universal", canRunShortcuts ? @"yes" : @"no", *dataIsOff ? @"yes" : @"no");
     if([NSUserDefaults.lcSharedDefaults integerForKey:@"LCJITEnablerType"] != LCJITEnablerBuiltInStikJIT) {
         return @"This app asked for JIT. Select Built-in StikJIT in LiveContainer → Settings → JIT so it can be turned on automatically.";
@@ -724,7 +724,7 @@ static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunSho
     [fm removeItemAtPath:resultPath error:nil];
     JLOG(log, @"Helper %@. Process debugged now: %@", result ? @"reported back" : (LCJITHelperExited ? @"exited without a result" : @"timed out"), LCJITIsDebugged(pid) ? @"yes" : @"no");
     for(NSString *line in result[@"log"]) {
-        if([line isKindOfClass:NSString.class]) [log addObject:[@"  [helper] " stringByAppendingString:line]];
+        if([line isKindOfClass:NSString.class]) [log addTimestamped:[@"[helper] " stringByAppendingString:line]];
     }
     if(!result) {
         if(LCJITIsDebugged(pid)) return nil;
@@ -740,14 +740,19 @@ static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunSho
 @implementation LCSharedUtils (BuiltInJIT)
 
 + (void)requestBuiltInJITForPID:(pid_t)pid scriptBase64:(NSString *)script canRunShortcuts:(BOOL)canRunShortcuts dataIsOff:(BOOL)dataIsOff completion:(void (^)(NSString *error))completion {
+    [self requestBuiltInJITForPID:pid scriptBase64:script canRunShortcuts:canRunShortcuts dataIsOff:dataIsOff logName:nil completion:completion];
+}
+
++ (void)requestBuiltInJITForPID:(pid_t)pid scriptBase64:(NSString *)script canRunShortcuts:(BOOL)canRunShortcuts dataIsOff:(BOOL)dataIsOff logName:(NSString *)logName completion:(void (^)(NSString *error))completion {
+    LCJITLog *log = logName.length ? [LCJITLog continueLogNamed:logName title:@"Built-in StikJIT"] : [LCJITLog startWithTitle:@"Built-in StikJIT"];
     dispatch_async(dispatch_get_main_queue(), ^{
         if(LCJITRequestRunning) {
-            if(completion) completion(@"JIT is already being turned on. Wait a few seconds; if nothing happens, close the app and try again.");
+            NSString *error = [log finishWithError:@"JIT is already being turned on. Wait a few seconds; if nothing happens, close the app and try again."];
+            if(completion) completion(error);
             return;
         }
         LCJITRequestRunning = YES;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSMutableArray<NSString *> *log = [NSMutableArray array];
             BOOL dataOff = dataIsOff;
             NSString *error = LCJITPerformRequest(pid, script, canRunShortcuts, &dataOff, log);
             if(dataOff) {
@@ -759,11 +764,7 @@ static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunSho
                     LCJITRestoreDataWhenActive();
                 }
             }
-            JLOG(log, @"Result: %@", error ?: @"JIT enabled");
-            NSString *savedPath = [LCSharedUtils saveJITLog:log succeeded:error == nil];
-            if(error && savedPath) {
-                error = [error stringByAppendingString:@"\n\nA log was saved in LiveContainer → Settings → JIT → JIT Logs."];
-            }
+            error = [log finishWithError:error];
             dispatch_async(dispatch_get_main_queue(), ^{
                 LCJITHelperExtension = nil;
                 LCJITRequestRunning = NO;
@@ -774,6 +775,10 @@ static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunSho
 }
 
 + (NSString *)jitLogsDirectory {
+    // The app group is shared by LiveContainer and apps running in multitask
+    // (LiveProcess), so one attempt can be logged from both.
+    NSString *group = NSUserDefaults.lcAppGroupPath;
+    if(group.length) return [group stringByAppendingPathComponent:@"LiveContainer/JIT Logs"];
     const char *home = getenv("LC_HOME_PATH");
     NSString *lcHome = home ? @(home) : NSHomeDirectory();
     return [lcHome stringByAppendingPathComponent:@"Documents/JIT Logs"];
@@ -790,40 +795,6 @@ static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunSho
     @synchronized(formatter) {
         return [formatter stringFromDate:NSDate.date];
     }
-}
-
-+ (NSString *)saveJITLog:(NSArray<NSString *> *)lines succeeded:(BOOL)succeeded {
-    NSInteger mode = [NSUserDefaults.lcSharedDefaults integerForKey:@"LCJITLogMode"];
-    if(mode == 2 || (mode == 0 && succeeded)) return nil;
-
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *dir = [self jitLogsDirectory];
-    if(![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) return nil;
-
-    NSDateFormatter *nameFormatter = [NSDateFormatter new];
-    nameFormatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
-    nameFormatter.dateFormat = @"yyyyMMdd_HHmmss";
-    NSString *name = [NSString stringWithFormat:@"jit_%@_%@.log", [nameFormatter stringFromDate:NSDate.date], succeeded ? @"ok" : @"failed"];
-    NSString *path = [dir stringByAppendingPathComponent:name];
-
-    NSBundle *lcBundle = NSUserDefaults.lcMainBundle ?: NSBundle.mainBundle;
-    NSMutableString *text = [NSMutableString string];
-    [text appendFormat:@"Built-in StikJIT log (%@)\n", succeeded ? @"JIT enabled" : @"JIT NOT enabled"];
-    [text appendFormat:@"Date: %@\n", NSDate.date];
-    [text appendFormat:@"App: %@\n", NSBundle.mainBundle.bundleIdentifier ?: @"?"];
-    [text appendFormat:@"LiveContainer: %@ %@\n", lcBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?", lcBundle.infoDictionary[@"LCVersionInfo"] ?: @""];
-    [text appendFormat:@"iOS: %@\n\n", NSProcessInfo.processInfo.operatingSystemVersionString];
-    [text appendString:[lines componentsJoinedByString:@"\n"]];
-    [text appendString:@"\n"];
-    if(![text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]) return nil;
-
-    // keep the 30 newest logs
-    NSArray *files = [[fm contentsOfDirectoryAtPath:dir error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self BEGINSWITH 'jit_' AND self ENDSWITH '.log'"]];
-    files = [files sortedArrayUsingSelector:@selector(compare:)];
-    for(NSInteger i = 0; i + 30 < (NSInteger)files.count; i++) {
-        [fm removeItemAtPath:[dir stringByAppendingPathComponent:files[i]] error:nil];
-    }
-    return path;
 }
 
 + (NSString *)waitForBuiltInJITOnLaunch {
@@ -846,6 +817,102 @@ static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunSho
     }
     if(!finished) return @"Timed out waiting for Built-in StikJIT.";
     return result;
+}
+
+@end
+
+@implementation LCJITLog {
+    NSString *_path;    // nil when logging is off or the file couldn't be made
+}
+
++ (NSInteger)mode {
+    return [NSUserDefaults.lcSharedDefaults integerForKey:@"LCJITLogMode"];
+}
+
++ (instancetype)startWithTitle:(NSString *)title {
+    NSDateFormatter *f = [NSDateFormatter new];
+    f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    f.dateFormat = @"yyyyMMdd_HHmmss";
+    NSString *name = [NSString stringWithFormat:@"jit_%@_%d.log", [f stringFromDate:NSDate.date], getpid()];
+    return [[self alloc] initWithName:name title:title isNew:YES];
+}
+
++ (instancetype)continueLogNamed:(NSString *)name title:(NSString *)title {
+    // only plain file names made by startWithTitle:
+    if(!name.length || ![name hasPrefix:@"jit_"] || ![name hasSuffix:@".log"] || [name containsString:@"/"]) {
+        return [self startWithTitle:title];
+    }
+    return [[self alloc] initWithName:name title:title isNew:NO];
+}
+
+- (instancetype)initWithName:(NSString *)name title:(NSString *)title isNew:(BOOL)isNew {
+    self = [super init];
+    _name = name;
+    if(LCJITLog.mode == 2) return self;
+    NSString *dir = [LCSharedUtils jitLogsDirectory];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if(![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) return self;
+    _path = [dir stringByAppendingPathComponent:name];
+    if(isNew || ![fm fileExistsAtPath:_path]) {
+        NSBundle *lcBundle = NSUserDefaults.lcMainBundle ?: NSBundle.mainBundle;
+        NSString *header = [NSString stringWithFormat:@"%@ log\nStarted: %@\nLiveContainer: %@ %@\niOS: %@\n\n",
+            title, NSDate.date,
+            lcBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?", lcBundle.infoDictionary[@"LCVersionInfo"] ?: @"",
+            NSProcessInfo.processInfo.operatingSystemVersionString];
+        if(![header writeToFile:_path atomically:YES encoding:NSUTF8StringEncoding error:nil]) {
+            _path = nil;
+            return self;
+        }
+        [self.class prune:dir];
+    }
+    [self add:[NSString stringWithFormat:@"--- %@ (%@, pid %d) ---", title, NSBundle.mainBundle.bundleIdentifier ?: @"?", getpid()]];
+    return self;
+}
+
+- (void)add:(NSString *)line {
+    [self addTimestamped:[NSString stringWithFormat:@"%@ %@", [LCSharedUtils jitLogTimestamp], line]];
+}
+
+- (void)addTimestamped:(NSString *)line {
+    NSLog(@"[Built-in StikJIT] %@", line);
+    @synchronized(self) {
+        if(!_path) return;
+        FILE *file = fopen(_path.fileSystemRepresentation, "a");
+        if(!file) return;
+        fprintf(file, "%s\n", line.UTF8String ?: "");
+        fclose(file);
+    }
+}
+
+- (NSString *)finishWithError:(NSString *)error {
+    [self add:[NSString stringWithFormat:@"Result: %@", error ?: @"JIT enabled"]];
+    NSString *finalPath = nil;
+    @synchronized(self) {
+        if(_path) {
+            NSFileManager *fm = NSFileManager.defaultManager;
+            if(!error && LCJITLog.mode != 1) {
+                [fm removeItemAtPath:_path error:nil];
+            } else {
+                finalPath = [[_path stringByDeletingPathExtension] stringByAppendingString:error ? @"_failed.log" : @"_ok.log"];
+                if(![fm moveItemAtPath:_path toPath:finalPath error:nil]) finalPath = _path;
+            }
+            _path = nil;
+        }
+    }
+    if(error && finalPath) {
+        return [error stringByAppendingString:@"\n\nA log was saved in LiveContainer → Settings → JIT → JIT Logs."];
+    }
+    return error;
+}
+
++ (void)prune:(NSString *)dir {
+    // keep the 30 newest logs
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray *files = [[fm contentsOfDirectoryAtPath:dir error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self BEGINSWITH 'jit_' AND self ENDSWITH '.log'"]];
+    files = [files sortedArrayUsingSelector:@selector(compare:)];
+    for(NSInteger i = 0; i + 30 < (NSInteger)files.count; i++) {
+        [fm removeItemAtPath:[dir stringByAppendingPathComponent:files[i]] error:nil];
+    }
 }
 
 @end

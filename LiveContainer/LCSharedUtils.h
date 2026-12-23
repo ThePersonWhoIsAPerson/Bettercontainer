@@ -31,10 +31,23 @@
 // Called before the guest app's code runs when it was launched with JIT
 // (not in multitask). Waits up to 60 s for JIT; returns an error or nil.
 + (NSString *)waitForBuiltInJITOnLaunch;
++ (void)requestBuiltInJITForPID:(pid_t)pid scriptBase64:(NSString *)script canRunShortcuts:(BOOL)canRunShortcuts dataIsOff:(BOOL)dataIsOff logName:(NSString *)logName completion:(void (^)(NSString *error))completion;
 // JIT logs, shown in LiveContainer → Settings → JIT → JIT Logs.
-// LCJITLogMode (shared defaults): 0 = failures only (default), 1 = every attempt, 2 = off.
+// LCJITLogMode (shared defaults): 0 = keep failed ones (default), 1 = keep all, 2 = off.
 + (NSString *)jitLogsDirectory;
 + (NSString *)jitLogTimestamp;
-// Saves a log for one JIT attempt if LCJITLogMode allows it. Returns the file path or nil.
-+ (NSString *)saveJITLog:(NSArray<NSString *> *)lines succeeded:(BOOL)succeeded;
+@end
+
+// One JIT attempt's log. The file is written line by line as things happen, so
+// an attempt that hangs or crashes still leaves a log. Several processes (the
+// app asking, LiveContainer, the helper) can add to the same file by name.
+@interface LCJITLog : NSObject
+@property(nonatomic, readonly) NSString *name;
++ (instancetype)startWithTitle:(NSString *)title NS_SWIFT_NAME(start(title:));
+// Adds to the log a request forwarded from another process started (or starts a new one).
++ (instancetype)continueLogNamed:(NSString *)name title:(NSString *)title NS_SWIFT_NAME(continueLogNamed(_:title:));
+- (void)add:(NSString *)line NS_SWIFT_NAME(add(_:));
+- (void)addTimestamped:(NSString *)line;
+// Ends the log. Returns the error, with a note pointing at the log when one was kept.
+- (NSString *)finishWithError:(NSString *)error NS_SWIFT_NAME(finishWithError(_:));
 @end

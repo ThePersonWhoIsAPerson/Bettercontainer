@@ -19,7 +19,7 @@ struct LCJITLogsView: View {
     var body: some View {
         List {
             if files.isEmpty {
-                Text("No JIT logs yet. A log is saved here when JIT can't be turned on (change this with \"Save JIT logs\").")
+                Text("No JIT logs yet. Each JIT attempt is logged here while it runs; by default only failed ones are kept (change this with \"Save JIT logs\").")
                     .foregroundColor(.secondary)
             } else {
                 ForEach(files, id: \.self) { file in
@@ -27,8 +27,8 @@ struct LCJITLogsView: View {
                         LCJITLogDetailView(file: file)
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(file.lastPathComponent.hasSuffix("_failed.log") ? "Failed" : "Enabled")
-                                .foregroundColor(file.lastPathComponent.hasSuffix("_failed.log") ? .red : .green)
+                            let state = Self.state(of: file)
+                            Text(state.0).foregroundColor(state.1)
                             Text(file.lastPathComponent)
                                 .font(.caption)
                                 .foregroundColor(.secondary)
@@ -61,7 +61,15 @@ struct LCJITLogsView: View {
             }
             Button("lc.common.cancel".loc, role: .cancel) { }
         }
+        .refreshable { reload() }
         .onAppear(perform: reload)
+    }
+
+    private static func state(of file: URL) -> (String, Color) {
+        let name = file.lastPathComponent
+        if name.hasSuffix("_failed.log") { return ("Failed", .red) }
+        if name.hasSuffix("_ok.log") { return ("Enabled", .green) }
+        return ("Running or didn't finish", .orange)
     }
 
     private func reload() {

@@ -154,31 +154,38 @@ struct LCTabView: View {
     /// stikdebug://enable-jit, which the guest hooks forward here).
     func enableJITFromURL(_ url: URL) {
         let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        guard let pidStr = items.first(where: { $0.name == "pid" })?.value, let pid = Int32(pidStr), pid > 0 else {
+        let logName = items.first(where: { $0.name == "log" })?.value
+        let pidValue = items.first(where: { $0.name == "pid" })?.value
+        guard let pidStr = pidValue, let pid = Int32(pidStr), pid > 0 else {
+            let jitLog = LCJITLog.continueLogNamed(logName ?? "", title: "LiveContainer")
+            showJITError(jitLog.finishWithError("The JIT request had no valid process id (\(pidValue ?? "none")).") ?? "")
             return
         }
         let script = items.first(where: { $0.name == "script-data" })?.value
         guard LCBuiltInJIT.isSelected else {
-            errorInfo = "An app asked for JIT. Select Built-in StikJIT in Settings → JIT so LiveContainer can enable it automatically."
-            errorShow = true
+            let jitLog = LCJITLog.continueLogNamed(logName ?? "", title: "LiveContainer")
+            showJITError(jitLog.finishWithError("An app asked for JIT. Select Built-in StikJIT in Settings → JIT so LiveContainer can enable it automatically.") ?? "")
             return
         }
         // "Launch with JIT" may already have attached: nothing to do then.
         if Self.isProcessDebugged(pid) {
+            let jitLog = LCJITLog.continueLogNamed(logName ?? "", title: "LiveContainer")
+            jitLog.add("pid \(pid) is already debugged (JIT already on).")
+            _ = jitLog.finishWithError(nil)
             return
         }
         Task {
             do {
-                try await LCBuiltInJIT.enableReachable(pid: pid, scriptBase64: script) { message in
-                    NSLog("[Built-in StikJIT] %@", message)
-                }
+                try await LCBuiltInJIT.enableReachable(pid: pid, scriptBase64: script, logName: logName) { _ in }
             } catch {
-                await MainActor.run {
-                    errorInfo = "Built-in StikJIT could not enable JIT: \(error.localizedDescription)"
-                    errorShow = true
-                }
+                await MainActor.run { showJITError("Built-in StikJIT could not enable JIT: \(error.localizedDescription)") }
             }
         }
+    }
+
+    private func showJITError(_ message: String) {
+        errorInfo = message
+        errorShow = true
     }
 
     private typealias CsopsFn = @convention(c) (pid_t, UInt32, UnsafeMutableRawPointer?, Int) -> Int32

@@ -68,19 +68,24 @@ static BOOL LCForwardStikDebugJITRequest(NSURL *url, void (^completion)(BOOL)) {
     for(NSURLQueryItem *item in comp.queryItems) {
         if([item.name isEqualToString:@"script-data"]) scriptData = item.value;
     }
+    Class logClass = NSClassFromString(@"LCJITLog");
+    id jitLog = [logClass startWithTitle:@"JIT request"];
+    [jitLog add:[NSString stringWithFormat:@"%@ asked for JIT: %@", NSBundle.mainBundle.bundleIdentifier ?: @"?", [url.absoluteString componentsSeparatedByString:@"script-data="].firstObject]];
     if(!NSUserDefaults.isLiveProcess) {
         // The app runs inside LiveContainer's own process. Like StikDebug,
         // a separate helper process attaches to it from outside.
+        [jitLog add:@"App runs in LiveContainer's process: starting the helper from here."];
         Class utils = NSClassFromString(@"LCSharedUtils");
-        SEL sel = NSSelectorFromString(@"requestBuiltInJITForPID:scriptBase64:canRunShortcuts:dataIsOff:completion:");
+        SEL sel = NSSelectorFromString(@"requestBuiltInJITForPID:scriptBase64:canRunShortcuts:dataIsOff:logName:completion:");
         if(![utils respondsToSelector:sel]) {
+            LCShowAlert([jitLog finishWithError:@"This LiveContainer build has no built-in StikJIT."]);
             if(completion) completion(NO);
             return YES;
         }
         void (^done)(NSString *) = ^(NSString *error) {
             if(error) LCShowAlert(error);
         };
-        ((void (*)(id, SEL, pid_t, NSString *, BOOL, BOOL, id))objc_msgSend)(utils, sel, getpid(), scriptData, YES, NO, done);
+        ((void (*)(id, SEL, pid_t, NSString *, BOOL, BOOL, NSString *, id))objc_msgSend)(utils, sel, getpid(), scriptData, YES, NO, [jitLog name], done);
         if(completion) completion(YES);
         return YES;
     }
@@ -89,8 +94,17 @@ static BOOL LCForwardStikDebugJITRequest(NSURL *url, void (^completion)(BOOL)) {
     fwd.host = @"enable-jit";
     NSMutableArray *items = [NSMutableArray arrayWithObject:[NSURLQueryItem queryItemWithName:@"pid" value:[NSString stringWithFormat:@"%d", getpid()]]];
     if(scriptData.length) [items addObject:[NSURLQueryItem queryItemWithName:@"script-data" value:scriptData]];
+    if([jitLog name]) [items addObject:[NSURLQueryItem queryItemWithName:@"log" value:[jitLog name]]];
     fwd.queryItems = items;
-    [UIApplication.sharedApplication openURL:fwd.URL options:@{} completionHandler:completion];
+    [jitLog add:[NSString stringWithFormat:@"App runs in multitask (pid %d): asking LiveContainer (%@://) to attach.", getpid(), fwd.scheme]];
+    [UIApplication.sharedApplication openURL:fwd.URL options:@{} completionHandler:^(BOOL success) {
+        if(success) {
+            [jitLog add:@"LiveContainer received the request."];
+        } else {
+            LCShowAlert([jitLog finishWithError:[NSString stringWithFormat:@"iOS wouldn't pass the JIT request to LiveContainer (%@://).", fwd.scheme]]);
+        }
+        if(completion) completion(success);
+    }];
     return YES;
 }
 
