@@ -1,0 +1,32 @@
+#!/bin/bash
+# Builds Union Engine (UnionEngine/, Rust + isideload) for iOS and copies
+# libUnionEngine.dylib into the app's Frameworks.
+#
+# Usage: .github/build_union_engine.sh <path/to/LiveContainer.app>
+set -euo pipefail
+
+APP="$1"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+if ! command -v cargo >/dev/null 2>&1; then
+  if [ -x "$HOME/.cargo/bin/cargo" ]; then
+    export PATH="$HOME/.cargo/bin:$PATH"
+  else
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
+    export PATH="$HOME/.cargo/bin:$PATH"
+  fi
+fi
+rustup target add aarch64-apple-ios
+
+export IPHONEOS_DEPLOYMENT_TARGET=15.0
+export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+export CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$(xcrun --sdk iphoneos -f clang)"
+export CC_aarch64_apple_ios="$(xcrun --sdk iphoneos -f clang)"
+
+cd "$ROOT/UnionEngine"
+cargo build --release --locked --target aarch64-apple-ios 2>&1 | tail -40
+LIB="$ROOT/UnionEngine/target/aarch64-apple-ios/release/libunion_engine.dylib"
+cp "$LIB" "$APP/Frameworks/libUnionEngine.dylib"
+install_name_tool -id @rpath/libUnionEngine.dylib "$APP/Frameworks/libUnionEngine.dylib"
+ls -la "$APP/Frameworks/libUnionEngine.dylib"
+codesign -f -s - "$APP/Frameworks/libUnionEngine.dylib"
