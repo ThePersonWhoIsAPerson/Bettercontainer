@@ -71,6 +71,30 @@ final class SideStoreAppsModel: ObservableObject {
         return image
     }
 
+    /// The Apple Account signed in to the built-in SideStore, if any.
+    nonisolated static func activeAppleID() -> String? {
+        let url = LCSharedUtils.appGroupPath()
+            .appendingPathComponent("Database")
+            .appendingPathComponent("SideStore.sqlite")
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK else {
+            sqlite3_close(db)
+            return nil
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 500)
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT ZAPPLEID FROM ZACCOUNT WHERE ZISACTIVEACCOUNT = 1 LIMIT 1", -1, &statement, nil) == SQLITE_OK else {
+            sqlite3_finalize(statement)
+            return nil
+        }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW, let raw = sqlite3_column_text(statement, 0) else { return nil }
+        let appleID = String(cString: raw)
+        return appleID.isEmpty ? nil : appleID
+    }
+
     /// Reads SideStore's Core Data store directly (read-only).
     nonisolated private static func readApps(from url: URL) -> [SideStoreInstalledApp] {
         guard FileManager.default.fileExists(atPath: url.path) else { return [] }

@@ -18,6 +18,7 @@ struct LCTabView: View {
     @State var shouldToggleMainWindowOpen = false
     @Environment(\.scenePhase) var scenePhase
     @StateObject var downloadHelper = DownloadHelper()
+    @State private var pairingOfferShown = false
 
     let pub = NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)
     
@@ -48,6 +49,12 @@ struct LCTabView: View {
                     Label("lc.tabView.settings".loc, systemImage: "gearshape.fill")
                 }
                 .tag(LCTabIdentifier.settings)
+        }
+        .sheet(isPresented: $pairingOfferShown) {
+            UnionPairingView()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { offerPairingAfterSignInIfNeeded() }
         }
         .downloadAlert(helper: downloadHelper)
         .environmentObject(downloadHelper)
@@ -98,6 +105,7 @@ struct LCTabView: View {
             closeDuplicatedWindow()
             applyBuiltInJITLaunchDefaults()
             LCBuiltInJIT.syncPairingWithSideStore()
+            offerPairingAfterSignInIfNeeded()
             checkLastLaunchError()
             checkTeamId()
             checkAndSaveBundleId()
@@ -116,6 +124,23 @@ struct LCTabView: View {
         }
     }
     
+    /// Union: once someone signs in to SideStore and there is no remote
+    /// pairing file yet, open the one-time pairing sheet (once per account).
+    func offerPairingAfterSignInIfNeeded() {
+        guard DataManager.shared.model.multiLCStatus != 2, !pairingOfferShown else { return }
+        LCBuiltInJIT.syncPairingWithSideStore()
+        guard !UnionPairingService.hasRemotePairingFile else { return }
+        Task.detached(priority: .utility) {
+            guard let appleID = SideStoreAppsModel.activeAppleID() else { return }
+            await MainActor.run {
+                let key = "UnionPairingOfferedFor"
+                guard UserDefaults.standard.string(forKey: key) != appleID else { return }
+                UserDefaults.standard.set(appleID, forKey: key)
+                pairingOfferShown = true
+            }
+        }
+    }
+
     func dispatchURL(url: URL) {
         if url.host?.lowercased() == "enable-jit" {
             enableJITFromURL(url)

@@ -9,6 +9,9 @@ mv "$archive_path.xcarchive/Products/Applications" Payload
 # Built-in StikJIT (loaded on demand by LiveContainer, iOS 17.4+)
 bash .github/build_stikjit_bridge.sh Payload/LiveContainer.app
 
+# Union: on-device Remote Pairing (StikDebug's method)
+bash .github/build_union_pairing.sh Payload/LiveContainer.app
+
 # temporarily move sidestore support framrwork to tmp before zip
 mkdir tmp
 mv Payload/LiveContainer.app/Frameworks/SideStoreSupport.framework ./tmp

@@ -100,6 +100,7 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_remotepairing._tcp</string>
+		<string>_unionpairprobe._tcp</string>
 		<string>_FC9F5ED42C8A._tcp</string>
 		<string>_airplay._tcp</string>
 		<string>_raop._tcp</string>
@@ -175,7 +176,7 @@
 	<key>NSIdentityUsageDescription</key>
 	<string>The guest app is requesting for this permission.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>The guest app is requesting for this permission.</string>
+	<string>Union uses the local network to pair this iPhone for SideStore and JIT, and for apps you run inside Union.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>The guest app is requesting for this permission.</string>
 	<key>NSLocationDefaultAccuracyReduced</key>

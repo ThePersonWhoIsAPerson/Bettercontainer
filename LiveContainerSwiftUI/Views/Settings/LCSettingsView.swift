@@ -70,6 +70,7 @@ struct LCSettingsView: View {
     @AppStorage("LCCellularJITOffShortcutName", store: LCUtils.appGroupUserDefault) var cellularJITOffShortcutName = LCBuiltInJIT.defaultCellularOffShortcutName
     @AppStorage("LCCellularJITOnShortcutName", store: LCUtils.appGroupUserDefault) var cellularJITOnShortcutName = LCBuiltInJIT.defaultCellularOnShortcutName
     @State private var cellularJITHelpShown = false
+    @State private var pairingSheetShown = false
     
     @State var store : Store = .Unknown
     
@@ -166,6 +167,11 @@ struct LCSettingsView: View {
                 errorInfo = error.localizedDescription
                 errorShow = true
             }
+        }
+        .sheet(isPresented: $pairingSheetShown, onDismiss: {
+            builtInJITHasPairingFile = LCBuiltInJIT.hasPairingFile
+        }) {
+            UnionPairingView()
         }
         .alert("lc.common.error".loc, isPresented: $errorShow){
         } message: {
@@ -437,10 +443,15 @@ struct LCSettingsView: View {
                         Text(pairingSummary)
                             .foregroundColor(pairingSummary == "Missing" ? .red : .secondary)
                     }
+                    Button {
+                        pairingSheetShown = true
+                    } label: {
+                        Label(UnionPairingService.hasRemotePairingFile ? "Pair Again" : "Pair This iPhone", systemImage: "link.badge.plus")
+                    }
                 } header: {
                     Text("Shared pairing")
                 } footer: {
-                    Text("Union uses one pairing file for both SideStore and StikJIT. Make or import it once, in either place, and both use it.")
+                    Text("Union makes the pairing file on this iPhone, no computer needed, and uses it for both SideStore and StikJIT. You can also import one below.")
                 }
                 Section {
                     if JITEnabler == .SideJITServer || JITEnabler == .JITStreamerEBLegacy {
