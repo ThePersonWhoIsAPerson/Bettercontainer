@@ -65,7 +65,7 @@ struct LCSettingsView: View {
     @State private var builtInJITHasPairingFile = LCBuiltInJIT.hasPairingFile
     @State private var builtInJITStatus = ""
     @State private var builtInJITPreparing = false
-    @AppStorage("LCCellularJITShortcutEnabled", store: LCUtils.appGroupUserDefault) var cellularJITShortcutEnabled = true
+    @AppStorage("LCCellularJITShortcutEnabled", store: LCUtils.appGroupUserDefault) var cellularJITShortcutEnabled = false
     @AppStorage("LCCellularJITShortcutName", store: LCUtils.appGroupUserDefault) var cellularJITShortcutName = LCBuiltInJIT.defaultCellularShortcutName
     @State private var cellularJITHelpShown = false
     
@@ -202,7 +202,7 @@ struct LCSettingsView: View {
                     Text("JIT")
                 } footer: {
                     if JITEnabler == .BuiltInStikJIT {
-                        Text("Built-in StikJIT enables JIT inside LiveContainer without opening StikDebug. Requires iOS 17.4+, Developer Mode, a pairing file and LocalDevVPN connected. JIT apps always open as a LiveProcess, so keep LiveContainer open (multitask window mode is recommended) while using them. Without Wi-Fi, LiveContainer can toggle Airplane Mode for you through a Shortcut (see below).")
+                        Text("Built-in StikJIT enables JIT inside LiveContainer without opening StikDebug. Requires iOS 17.4+, Developer Mode, a pairing file and LocalDevVPN connected. JIT apps always open as a LiveProcess, so keep LiveContainer open (multitask window mode is recommended) while using them. JIT needs Wi-Fi (any network, internet not required): iOS blocks the debug connection on cellular. Optionally, LiveContainer can toggle Airplane Mode briefly through a Shortcut to get around this; it is off by default.")
                     } else {
                         Text("lc.settings.JitDesc".loc)
                     }
@@ -804,7 +804,7 @@ extension LCSettingsView {
             Text("Force JIT Script")
         }
         Toggle(isOn: $cellularJITShortcutEnabled) {
-            Text("Cellular: run Airplane Mode shortcut")
+            Text("Cellular: run Airplane Mode shortcut (optional)")
         }
         if cellularJITShortcutEnabled {
             HStack {

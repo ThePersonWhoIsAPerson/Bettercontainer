@@ -679,7 +679,7 @@ enum LCBuiltInJIT {
 
     static let defaultCellularShortcutName = "LiveContainer JIT"
     static var cellularShortcutEnabled: Bool {
-        LCUtils.appGroupUserDefault.object(forKey: "LCCellularJITShortcutEnabled") as? Bool ?? true
+        LCUtils.appGroupUserDefault.object(forKey: "LCCellularJITShortcutEnabled") as? Bool ?? false
     }
     static var cellularShortcutName: String {
         let name = LCUtils.appGroupUserDefault.string(forKey: "LCCellularJITShortcutName") ?? ""
@@ -767,7 +767,7 @@ enum LCBuiltInJIT {
             throw "Can't reach this device through LocalDevVPN. Make sure LocalDevVPN is connected, then try again."
         }
         guard cellularShortcutEnabled else {
-            throw "No Wi-Fi. Turn on cellular data, connect LocalDevVPN, toggle Airplane Mode, then try again (or enable \"Cellular: run Airplane Mode shortcut\" in Settings)."
+            throw "JIT needs Wi-Fi: iOS blocks the debug connection while you're on cellular. Connect to any Wi-Fi network (it doesn't need internet) with LocalDevVPN on, then try again. Optionally, enable \"Cellular: run Airplane Mode shortcut\" in Settings → JIT."
         }
         log("No Wi-Fi: running the \"\(cellularShortcutName)\" shortcut to toggle Airplane Mode...")
         guard await runCellularShortcut() else {
