@@ -49,11 +49,17 @@ int LiveProcessMain(int argc, char *argv[]) {
     NSString *customPayloadDylib = appInfo[@"customPayloadDylib"];
     if(customPayloadDylib) {
         void *handle = dlopen(customPayloadDylib.fileSystemRepresentation, RTLD_LAZY);
-        NSCAssert(appInfo, @"Failed to load custom payload dylib at path: %@", customPayloadDylib);
+        if(!handle) {
+            NSLog(@"Failed to load custom payload dylib at path %@: %s", customPayloadDylib, dlerror());
+            return 1;
+        }
         
         NSString *customPayloadEntry = appInfo[@"customPayloadEntry"];
-        NSCAssert(customPayloadEntry, @"Missing customPayloadEntry");
-        int (*payloadEntry)(int, char **, char **, char **) = dlsym(handle, customPayloadEntry.UTF8String);
+        int (*payloadEntry)(int, char **, char **, char **) = customPayloadEntry ? dlsym(handle, customPayloadEntry.UTF8String) : NULL;
+        if(!payloadEntry) {
+            NSLog(@"Missing custom payload entry %@", customPayloadEntry);
+            return 1;
+        }
         return payloadEntry(argc, argv, _envp, _apple);
     }
     

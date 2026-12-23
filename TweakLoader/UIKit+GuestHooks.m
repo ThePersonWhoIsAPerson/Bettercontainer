@@ -4,6 +4,9 @@
 #import "../LiveContainer/utils.h"
 #import <LocalAuthentication/LocalAuthentication.h>
 #import "Localization.h"
+#import <objc/message.h>
+
+void LCShowAlert(NSString* message);
 
 UIInterfaceOrientation LCOrientationLock = UIInterfaceOrientationUnknown;
 NSMutableArray<NSString*>* LCSupportedUrlSchemes = nil;
@@ -12,6 +15,15 @@ BOOL launchURLProcessed = NO;
 __attribute__((constructor))
 static void UIKitGuestHooksInit() {
     if(!NSUserDefaults.lcGuestAppId) return;
+    NSString *jitLaunchError = [NSUserDefaults.lcUserDefaults stringForKey:@"LCBuiltInJITLaunchError"];
+    if(jitLaunchError) {
+        [NSUserDefaults.lcUserDefaults removeObjectForKey:@"LCBuiltInJITLaunchError"];
+        __block id observer = [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            [NSNotificationCenter.defaultCenter removeObserver:observer];
+            observer = nil;
+            LCShowAlert(jitLaunchError);
+        }];
+    }
     swizzle(UIApplication.class, @selector(_applicationOpenURLAction:payload:origin:), @selector(hook__applicationOpenURLAction:payload:origin:));
     swizzle(UIApplication.class, @selector(_connectUISceneFromFBSScene:transitionContext:), @selector(hook__connectUISceneFromFBSScene:transitionContext:));
     swizzle(UIApplication.class, @selector(openURL:options:completionHandler:), @selector(hook_openURL:options:completionHandler:));
@@ -57,21 +69,19 @@ static BOOL LCForwardStikDebugJITRequest(NSURL *url, void (^completion)(BOOL)) {
         if([item.name isEqualToString:@"script-data"]) scriptData = item.value;
     }
     if(!NSUserDefaults.isLiveProcess) {
-        // The app runs inside LiveContainer's own process, which can't attach a
-        // debugger to itself. Tell the user how to launch it so JIT works.
-        dispatch_async(dispatch_get_main_queue(), ^{
-            UIWindow *window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"LiveContainer" message:@"This app asked for JIT. To enable it automatically, close the app, then in LiveContainer long-press it, open its settings, turn on \"Launch with JIT\" and open it again." preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
-                window.windowScene = nil;
-            }]];
-            window.rootViewController = [UIViewController new];
-            window.windowLevel = UIApplication.sharedApplication.windows.lastObject.windowLevel + 1;
-            window.windowScene = (id)UIApplication.sharedApplication.connectedScenes.anyObject;
-            [window makeKeyAndVisible];
-            [window.rootViewController presentViewController:alert animated:YES completion:nil];
-        });
-        if(completion) completion(NO);
+        // The app runs inside LiveContainer's own process. Like StikDebug,
+        // a separate helper process attaches to it from outside.
+        Class utils = NSClassFromString(@"LCSharedUtils");
+        SEL sel = NSSelectorFromString(@"requestBuiltInJITForPID:scriptBase64:canRunShortcuts:dataIsOff:completion:");
+        if(![utils respondsToSelector:sel]) {
+            if(completion) completion(NO);
+            return YES;
+        }
+        void (^done)(NSString *) = ^(NSString *error) {
+            if(error) LCShowAlert(error);
+        };
+        ((void (*)(id, SEL, pid_t, NSString *, BOOL, BOOL, id))objc_msgSend)(utils, sel, getpid(), scriptData, YES, NO, done);
+        if(completion) completion(YES);
         return YES;
     }
     NSURLComponents *fwd = [NSURLComponents new];

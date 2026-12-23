@@ -352,9 +352,7 @@ class LCAppModel: ObservableObject, Hashable {
         jitNeeded = false
 #endif
         if jitNeeded {
-            // Built-in StikJIT needs the guest in its own process so LiveContainer
-            // can attach to it, so JIT apps always launch as a LiveProcess.
-            if multitask || LCBuiltInJIT.isSelected, #available(iOS 17.4, *) {
+            if multitask, #available(iOS 17.4, *) {
                 // Built-in StikJIT checks reachability (and on cellular turns
                 // mobile data off and back on) when it attaches.
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -377,6 +375,20 @@ class LCAppModel: ObservableObject, Hashable {
                         }
                     }
                 }
+            } else if LCBuiltInJIT.isSelected {
+                // StikDebug-style: launch normally; before the app's code runs, a
+                // helper process (LiveProcess) attaches to it from outside.
+                let dataIsOff = try await LCBuiltInJIT.ensureDeviceReachable { message in
+                    NSLog("[Built-in StikJIT] %@", message)
+                }
+                UserDefaults.standard.set(true, forKey: "LCBuiltInJITOnLaunch")
+                UserDefaults.standard.set(dataIsOff, forKey: "LCBuiltInJITDataIsOff")
+                if let script = jitLaunchScriptJs, !script.isEmpty {
+                    UserDefaults.standard.set(script, forKey: "LCBuiltInJITOnLaunchScript")
+                } else {
+                    UserDefaults.standard.removeObject(forKey: "LCBuiltInJITOnLaunchScript")
+                }
+                LCSharedUtils.launchToGuestApp(withClassicMode: classicMode)
             } else {
                 // Non-multitask JIT flow remains unchanged
                 if let scriptData = jitLaunchScriptJs, !scriptData.isEmpty {

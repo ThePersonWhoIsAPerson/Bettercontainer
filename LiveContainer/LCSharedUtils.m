@@ -3,6 +3,15 @@
 #import "UIKitPrivate.h"
 #import "utils.h"
 @import MachO;
+#import <objc/message.h>
+#import <ifaddrs.h>
+#import <net/if.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
+#import <fcntl.h>
+#import <sys/select.h>
+#import <errno.h>
 
 extern NSUserDefaults *lcUserDefaults;
 extern NSString *lcAppUrlScheme;
@@ -431,4 +440,330 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
 
     return result;
 }
+@end
+
+
+#pragma mark - Built-in StikJIT helper
+
+static const NSInteger LCJITEnablerBuiltInStikJIT = 7;
+static id LCJITHelperExtension = nil;          // keeps the NSExtension alive while it runs
+static BOOL LCJITRequestRunning = NO;          // one request at a time (guarded by main queue)
+static volatile BOOL LCJITHelperExited = NO;   // the helper process ended (normally or not)
+
+static BOOL LCJITIsDebugged(pid_t pid) {
+    uint32_t flags = 0;
+    if(csops(pid, 0, &flags, sizeof(flags)) != 0) return NO;
+    return (flags & CS_DEBUGGED) != 0;
+}
+
+// TCP connect to the device's own lockdownd through LocalDevVPN.
+static BOOL LCJITDeviceReachable(double timeout) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if(fd < 0) return NO;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if(fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_len = sizeof(addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(62078);
+    inet_pton(AF_INET, "10.7.0.1", &addr.sin_addr);
+    BOOL ok = NO;
+    if(connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
+        ok = YES;
+    } else if(errno == EINPROGRESS) {
+        fd_set wset;
+        FD_ZERO(&wset);
+        FD_SET(fd, &wset);
+        struct timeval tv;
+        tv.tv_sec = (time_t)timeout;
+        tv.tv_usec = (suseconds_t)((timeout - (double)tv.tv_sec) * 1000000.0);
+        if(select(fd + 1, NULL, &wset, NULL, &tv) > 0) {
+            int err = 0;
+            socklen_t len = sizeof(err);
+            if(getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) ok = YES;
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+static BOOL LCJITIsOnWiFi(void) {
+    struct ifaddrs *list = NULL;
+    if(getifaddrs(&list) != 0) return NO;
+    BOOL wifi = NO;
+    for(struct ifaddrs *i = list; i; i = i->ifa_next) {
+        if(!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+        if(!(i->ifa_flags & IFF_UP) || !(i->ifa_flags & IFF_RUNNING)) continue;
+        if(strcmp(i->ifa_name, "en0") == 0) { wifi = YES; break; }
+    }
+    freeifaddrs(list);
+    return wifi;
+}
+
+static NSString *LCJITShortcutName(NSString *key, NSString *fallback) {
+    NSString *name = [[NSUserDefaults.lcSharedDefaults stringForKey:key] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    return name.length ? name : fallback;
+}
+
+static BOOL LCJITCellularShortcutsEnabled(void) {
+    id value = [NSUserDefaults.lcSharedDefaults objectForKey:@"LCCellularJITShortcutEnabled"];
+    return value ? [value boolValue] : YES;
+}
+
+// Opens a shortcut and waits until we've left and come back. Must not be
+// called on the main thread.
+static BOOL LCJITRunShortcut(NSString *name) {
+    if(NSThread.isMainThread) return NO;
+    Class appClass = NSClassFromString(@"UIApplication");
+    if(!appClass) return NO;
+    NSURLComponents *c = [NSURLComponents new];
+    c.scheme = @"shortcuts";
+    c.host = @"x-callback-url";
+    c.path = @"/run-shortcut";
+    NSString *back = [NSString stringWithFormat:@"%@://cellular-jit-done", NSUserDefaults.lcAppUrlScheme ?: @"livecontainer"];
+    c.queryItems = @[
+        [NSURLQueryItem queryItemWithName:@"name" value:name],
+        [NSURLQueryItem queryItemWithName:@"x-success" value:back],
+        [NSURLQueryItem queryItemWithName:@"x-error" value:back],
+        [NSURLQueryItem queryItemWithName:@"x-cancel" value:back],
+    ];
+    NSURL *url = c.URL;
+    if(!url) return NO;
+
+    dispatch_semaphore_t left = dispatch_semaphore_create(0);
+    dispatch_semaphore_t returned = dispatch_semaphore_create(0);
+    dispatch_semaphore_t openDone = dispatch_semaphore_create(0);
+    __block BOOL opened = NO;
+    __block id leftObserver = nil, backObserver = nil;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        leftObserver = [NSNotificationCenter.defaultCenter addObserverForName:@"UIApplicationDidEnterBackgroundNotification" object:nil queue:nil usingBlock:^(NSNotification *n) {
+            dispatch_semaphore_signal(left);
+        }];
+        backObserver = [NSNotificationCenter.defaultCenter addObserverForName:@"UIApplicationDidBecomeActiveNotification" object:nil queue:nil usingBlock:^(NSNotification *n) {
+            dispatch_semaphore_signal(returned);
+        }];
+        id app = ((id (*)(id, SEL))objc_msgSend)(appClass, @selector(sharedApplication));
+        if(!app) { dispatch_semaphore_signal(openDone); return; }
+        void (^handler)(BOOL) = ^(BOOL success) {
+            opened = success;
+            dispatch_semaphore_signal(openDone);
+        };
+        ((void (*)(id, SEL, NSURL *, NSDictionary *, id))objc_msgSend)(app, @selector(openURL:options:completionHandler:), url, @{}, handler);
+    });
+
+    BOOL ok = NO;
+    if(dispatch_semaphore_wait(openDone, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0 && opened) {
+        if(dispatch_semaphore_wait(left, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) == 0) {
+            // ignore "active" events from before we left
+            while(dispatch_semaphore_wait(returned, DISPATCH_TIME_NOW) == 0) {}
+            ok = dispatch_semaphore_wait(returned, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC)) == 0;
+        }
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSNotificationCenter.defaultCenter removeObserver:leftObserver];
+        [NSNotificationCenter.defaultCenter removeObserver:backObserver];
+    });
+    return ok;
+}
+
+// Runs the data-on shortcut now if the app is active, otherwise once it becomes active.
+static void LCJITRestoreDataWhenActive(void) {
+    NSString *onName = LCJITShortcutName(@"LCCellularJITOnShortcutName", @"TurnOnData");
+    dispatch_async(dispatch_get_main_queue(), ^{
+        Class appClass = NSClassFromString(@"UIApplication");
+        id app = appClass ? ((id (*)(id, SEL))objc_msgSend)(appClass, @selector(sharedApplication)) : nil;
+        NSInteger state = app ? ((NSInteger (*)(id, SEL))objc_msgSend)(app, @selector(applicationState)) : 2;
+        if(app && state == 0 /* UIApplicationStateActive */) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ LCJITRunShortcut(onName); });
+            return;
+        }
+        __block id observer = [NSNotificationCenter.defaultCenter addObserverForName:@"UIApplicationDidBecomeActiveNotification" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+            [NSNotificationCenter.defaultCenter removeObserver:observer];
+            observer = nil;
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ LCJITRunShortcut(onName); });
+        }];
+    });
+}
+
+// Starts LiveProcess with libLCStikJIT as its payload. Returns an error or nil.
+static NSString *LCJITStartHelper(pid_t pid, NSString *script, NSString *pairingDir, NSString *ddiDir, NSString *resultName) {
+    NSBundle *mainBundle = NSUserDefaults.lcMainBundle ?: NSBundle.mainBundle;
+    NSBundle *liveProcess = [NSBundle bundleWithPath:[mainBundle.builtInPlugInsPath stringByAppendingPathComponent:@"LiveProcess.appex"]];
+    NSString *bundleId = liveProcess.bundleIdentifier;
+    if(!bundleId) {
+        return @"LiveContainer's helper extension (LiveProcess) is missing. Reinstall LiveContainer and keep its extensions.";
+    }
+    NSString *dylib = [mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"libLCStikJIT.dylib"];
+    if(![NSFileManager.defaultManager fileExistsAtPath:dylib]) {
+        return @"Built-in StikJIT isn't included in this LiveContainer build.";
+    }
+    NSError *error = nil;
+    NSExtension *extension = [NSExtension extensionWithIdentifier:bundleId error:&error];
+    if(!extension) {
+        return [NSString stringWithFormat:@"Couldn't open the helper extension: %@", error.localizedDescription ?: @"unknown error"];
+    }
+    extension.preferredLanguages = @[];
+
+    NSData *pairingBookmark = [[NSURL fileURLWithPath:pairingDir isDirectory:YES] bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:nil relativeToURL:nil error:&error];
+    NSData *ddiBookmark = pairingBookmark ? [[NSURL fileURLWithPath:ddiDir isDirectory:YES] bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:nil relativeToURL:nil error:&error] : nil;
+    if(!pairingBookmark || !ddiBookmark) {
+        return [NSString stringWithFormat:@"Couldn't share the JIT files with the helper: %@", error.localizedDescription ?: @"unknown error"];
+    }
+
+    NSMutableDictionary *info = @{
+        @"customPayloadDylib": dylib,
+        @"customPayloadEntry": @"lc_stikjit_helper_main",
+        @"jitPID": @(pid),
+        @"pairingDirBookmark": pairingBookmark,
+        @"ddiDirBookmark": ddiBookmark,
+        @"resultFileName": resultName,
+        @"forceScript": @([NSUserDefaults.lcSharedDefaults boolForKey:@"LCBuiltInStikJITForceScript"]),
+    }.mutableCopy;
+    if(script.length) info[@"scriptBase64"] = script;
+    NSExtensionItem *item = [NSExtensionItem new];
+    item.userInfo = info;
+
+    dispatch_semaphore_t started = dispatch_semaphore_create(0);
+    __block BOOL ok = NO;
+    LCJITHelperExtension = extension;
+    LCJITHelperExited = NO;
+    [extension setRequestCancellationBlock:^(NSUUID *uuid, NSError *err) {
+        NSLog(@"[Built-in StikJIT] helper cancelled: %@", err);
+        LCJITHelperExited = YES;
+    }];
+    [extension setRequestInterruptionBlock:^(NSUUID *uuid) {
+        NSLog(@"[Built-in StikJIT] helper exited");
+        LCJITHelperExited = YES;
+    }];
+    [extension beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID *identifier) {
+        ok = identifier != nil;
+        dispatch_semaphore_signal(started);
+    }];
+    if(dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) != 0) {
+        return @"The JIT helper didn't start in time.";
+    }
+    return ok ? nil : @"The JIT helper process failed to start.";
+}
+
+static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunShortcuts, BOOL *dataIsOff) {
+    if([NSUserDefaults.lcSharedDefaults integerForKey:@"LCJITEnablerType"] != LCJITEnablerBuiltInStikJIT) {
+        return @"This app asked for JIT. Select Built-in StikJIT in LiveContainer → Settings → JIT so it can be turned on automatically.";
+    }
+    if(LCJITIsDebugged(pid)) return nil;
+
+    const char *home = getenv("LC_HOME_PATH");
+    NSString *lcHome = home ? @(home) : NSHomeDirectory();
+    NSString *pairingDir = [lcHome stringByAppendingPathComponent:@"Documents/StikJIT"];
+    NSString *ddiDir = [lcHome stringByAppendingPathComponent:@"Library/StikJIT"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if(![fm isReadableFileAtPath:[pairingDir stringByAppendingPathComponent:@"pairingFile.plist"]]) {
+        return @"Import a pairing file first: LiveContainer → Settings → JIT → Built-in StikJIT → Import Pairing File.";
+    }
+    [fm createDirectoryAtPath:ddiDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    if(!LCJITDeviceReachable(1.0)) {
+        if(LCJITIsOnWiFi()) {
+            return @"Can't reach this device through LocalDevVPN. Make sure LocalDevVPN is connected, then try again.";
+        }
+        if(!LCJITCellularShortcutsEnabled()) {
+            return @"JIT on cellular needs mobile data turned off briefly. Turn on \"Cellular: use SideStore's data shortcuts\" in LiveContainer → Settings → JIT, or connect to Wi-Fi.";
+        }
+        if(!*dataIsOff) {
+            if(!canRunShortcuts) {
+                return @"No Wi-Fi, and the cellular shortcut can't run at this moment. Try again from inside the app.";
+            }
+            NSString *offName = LCJITShortcutName(@"LCCellularJITOffShortcutName", @"TurnOffData");
+            if(!LCJITRunShortcut(offName)) {
+                return [NSString stringWithFormat:@"Couldn't run the \"%@\" shortcut. It's the one SideStore's Cellular Refresh uses; check it exists in the Shortcuts app.", offName];
+            }
+            *dataIsOff = YES;
+        }
+        BOOL reachable = NO;
+        for(int i = 0; i < 40 && !reachable; i++) {
+            reachable = LCJITDeviceReachable(0.5);
+            if(!reachable) usleep(200 * 1000);
+        }
+        if(!reachable) {
+            return @"Mobile data is off, but the device still isn't reachable through LocalDevVPN. Check LocalDevVPN is connected, then try again.";
+        }
+    }
+
+    NSString *resultName = [NSString stringWithFormat:@"helper-result-%d.plist", pid];
+    NSString *resultPath = [ddiDir stringByAppendingPathComponent:resultName];
+    [fm removeItemAtPath:resultPath error:nil];
+    NSString *error = LCJITStartHelper(pid, script, pairingDir, ddiDir, resultName);
+    if(error) return error;
+
+    // The helper writes its result when it's done. While it attaches this
+    // process is paused, which is fine: the wait just continues afterwards.
+    NSDictionary *result = nil;
+    int graceAfterExit = 8;                         // 2 s for the result file after the helper exits
+    for(int i = 0; i < 600 && !result; i++) {      // up to 150 s (first run may download the Developer Disk Image)
+        usleep(250 * 1000);
+        result = [NSDictionary dictionaryWithContentsOfFile:resultPath];
+        if(!result && LCJITHelperExited && --graceAfterExit <= 0) break;
+    }
+    [fm removeItemAtPath:resultPath error:nil];
+    if(!result) {
+        if(LCJITIsDebugged(pid)) return nil;
+        return LCJITHelperExited ? @"The JIT helper stopped unexpectedly." : @"The JIT helper didn't finish in time.";
+    }
+    if(![result[@"ok"] boolValue]) {
+        NSString *message = result[@"error"];
+        return [NSString stringWithFormat:@"Built-in StikJIT couldn't enable JIT: %@", message.length ? message : @"unknown error"];
+    }
+    return nil;
+}
+
+@implementation LCSharedUtils (BuiltInJIT)
+
++ (void)requestBuiltInJITForPID:(pid_t)pid scriptBase64:(NSString *)script canRunShortcuts:(BOOL)canRunShortcuts dataIsOff:(BOOL)dataIsOff completion:(void (^)(NSString *error))completion {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if(LCJITRequestRunning) {
+            if(completion) completion(nil);   // already on its way
+            return;
+        }
+        LCJITRequestRunning = YES;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            BOOL dataOff = dataIsOff;
+            NSString *error = LCJITPerformRequest(pid, script, canRunShortcuts, &dataOff);
+            if(dataOff) {
+                if(canRunShortcuts) {
+                    LCJITRunShortcut(LCJITShortcutName(@"LCCellularJITOnShortcutName", @"TurnOnData"));
+                } else {
+                    LCJITRestoreDataWhenActive();
+                }
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LCJITHelperExtension = nil;
+                LCJITRequestRunning = NO;
+                if(completion) completion(error);
+            });
+        });
+    });
+}
+
++ (NSString *)waitForBuiltInJITOnLaunch {
+    NSString *script = [lcUserDefaults stringForKey:@"LCBuiltInJITOnLaunchScript"];
+    BOOL dataIsOff = [lcUserDefaults boolForKey:@"LCBuiltInJITDataIsOff"];
+    [lcUserDefaults removeObjectForKey:@"LCBuiltInJITOnLaunch"];
+    [lcUserDefaults removeObjectForKey:@"LCBuiltInJITOnLaunchScript"];
+    [lcUserDefaults removeObjectForKey:@"LCBuiltInJITDataIsOff"];
+
+    __block BOOL finished = NO;
+    __block NSString *result = nil;
+    [self requestBuiltInJITForPID:getpid() scriptBase64:script canRunShortcuts:NO dataIsOff:dataIsOff completion:^(NSString *error) {
+        result = error;
+        finished = YES;
+    }];
+    // Spin the main run loop (completion arrives on the main queue).
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 170;
+    while(!finished && CFAbsoluteTimeGetCurrent() < deadline) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
+    }
+    if(!finished) return @"Timed out waiting for Built-in StikJIT.";
+    return result;
+}
+
 @end

@@ -334,6 +334,15 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     if([[lcUserDefaults objectForKey:@"LCWaitForDebugger"] boolValue]) {
         sleep(100);
     }
+    // Launched with JIT in LiveContainer's own process (Built-in StikJIT):
+    // a helper process attaches before the app's code runs.
+    if([lcUserDefaults boolForKey:@"LCBuiltInJITOnLaunch"]) {
+        NSString *jitError = [LCSharedUtils waitForBuiltInJITOnLaunch];
+        if(jitError) {
+            NSLog(@"[Built-in StikJIT] %@", jitError);
+            [lcUserDefaults setObject:jitError forKey:@"LCBuiltInJITLaunchError"];
+        }
+    }
     if (!LCSharedUtils.certificatePassword && !isSideStore) {
 #if !TARGET_OS_SIMULATOR
         if(@available(iOS 26.0 ,*))  {

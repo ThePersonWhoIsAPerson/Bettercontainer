@@ -190,17 +190,20 @@ struct LCTabView: View {
         return flags & 0x10000000 /* CS_DEBUGGED */ != 0
     }
 
-    /// Once: with Built-in StikJIT, open every app as its own process, full
-    /// screen, so an app's "enable JIT" request can be answered without a
-    /// restart. Each setting can still be changed in Settings → Multitask.
+    /// The previous build switched every app to multitask, full screen. JIT
+    /// requests no longer need that, so put those settings back once.
     func applyBuiltInJITLaunchDefaults() {
+        // A JIT launch that never reached the app must not trigger on the next one.
+        for stale in ["LCBuiltInJITOnLaunch", "LCBuiltInJITOnLaunchScript", "LCBuiltInJITDataIsOff"] {
+            UserDefaults.standard.removeObject(forKey: stale)
+        }
         let key = "LCBuiltInJITLaunchDefaultsApplied"
-        guard LCBuiltInJIT.isSelected, !UserDefaults.standard.bool(forKey: key) else { return }
-        UserDefaults.standard.set(true, forKey: "LCLaunchInMultitaskMode")
-        UserDefaults.standard.set(true, forKey: "LCLaunchMultitaskMaximized")
-        LCUtils.appGroupUserDefault.set(true, forKey: "LCMaxOneAppOnStage")
-        LCUtils.appGroupUserDefault.set(true, forKey: "LCHideCollapsedDock")
-        UserDefaults.standard.set(true, forKey: key)
+        guard UserDefaults.standard.bool(forKey: key) else { return }
+        UserDefaults.standard.set(false, forKey: "LCLaunchInMultitaskMode")
+        UserDefaults.standard.set(false, forKey: "LCLaunchMultitaskMaximized")
+        LCUtils.appGroupUserDefault.set(false, forKey: "LCMaxOneAppOnStage")
+        LCUtils.appGroupUserDefault.set(false, forKey: "LCHideCollapsedDock")
+        UserDefaults.standard.removeObject(forKey: key)
     }
 
     func closeDuplicatedWindow() {

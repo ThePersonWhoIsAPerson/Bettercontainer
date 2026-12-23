@@ -18,3 +18,17 @@
 + (NSArray<NSString*>*)lcUnorderedUrlSchemes;
 + (NSArray<NSString*>*)lcUrlSchemes;
 @end
+
+// Built-in StikJIT, StikDebug-style: a helper process (LiveContainer's
+// LiveProcess extension running libLCStikJIT) attaches to `pid` from outside,
+// so it works for apps running in LiveContainer's own process.
+@interface LCSharedUtils (BuiltInJIT)
+// Runs in the background. `completion` gets nil on success or an error
+// message, on the main queue. canRunShortcuts: UI is up, so the cellular
+// data shortcuts may run. dataIsOff: mobile data was already turned off
+// (by LiveContainer before launch) and must be turned back on afterwards.
++ (void)requestBuiltInJITForPID:(pid_t)pid scriptBase64:(NSString *)script canRunShortcuts:(BOOL)canRunShortcuts dataIsOff:(BOOL)dataIsOff completion:(void (^)(NSString *error))completion;
+// Called before the guest app's code runs when it was launched with JIT
+// (not in multitask). Waits up to 60 s for JIT; returns an error or nil.
++ (NSString *)waitForBuiltInJITOnLaunch;
+@end

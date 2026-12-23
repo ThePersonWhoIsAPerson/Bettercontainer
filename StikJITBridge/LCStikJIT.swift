@@ -7,9 +7,11 @@
 // Built by .github/build_stikjit_bridge.sh and placed in
 // LiveContainer.app/Frameworks next to StikJIT.framework.
 //
-// The JIT target is always a *different* process (the guest's LiveProcess), so
-// the main app can attach directly: StikJIT only needs a helper process when
-// an app wants JIT for itself.
+// The JIT target must be a *different* process from the one attaching. When the
+// guest is a LiveProcess, the main app attaches directly. When the guest runs
+// in LiveContainer's own process, LiveContainer starts its LiveProcess
+// extension with this library as a "custom payload" (lc_stikjit_helper_main),
+// and that helper attaches from outside, the way StikDebug does.
 
 import Foundation
 import StikJIT
@@ -114,5 +116,90 @@ public func lc_stikjit_reset_ddi(_ ddiDirectory: UnsafePointer<CChar>) -> Unsafe
         return nil
     } catch {
         return dup(error.localizedDescription)
+    }
+}
+
+
+// MARK: - Helper process entry (LiveProcess custom payload)
+
+private final class HelperLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+    func add(_ line: String) {
+        lock.lock(); lines.append(line); lock.unlock()
+    }
+    var all: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return Array(lines.suffix(50))
+    }
+}
+
+private typealias AppInfoGetter = @convention(c) (AnyClass, Selector) -> Unmanaged<NSDictionary>?
+
+/// Launch parameters LiveContainer passed to the LiveProcess extension.
+private func helperLaunchInfo() -> [String: Any] {
+    let sel = NSSelectorFromString("retrievedAppInfo")
+    guard let cls = NSClassFromString("LiveProcessHandler"),
+          let method = class_getClassMethod(cls, sel) else { return [:] }
+    let getter = unsafeBitCast(method_getImplementation(method), to: AppInfoGetter.self)
+    return (getter(cls, sel)?.takeUnretainedValue() as? [String: Any]) ?? [:]
+}
+
+/// Entry point when LiveProcess runs this library as its payload. Attaches to
+/// `jitPID`, writes the result for LiveContainer to read, then exits.
+@_cdecl("lc_stikjit_helper_main")
+public func lc_stikjit_helper_main(_ argc: Int32,
+                                   _ argv: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+                                   _ envp: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?,
+                                   _ apple: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32 {
+    let info = helperLaunchInfo()
+    let log = HelperLog()
+
+    func resolve(_ key: String) -> URL? {
+        guard let data = info[key] as? Data else { return nil }
+        var stale = false
+        guard let url = try? URL(resolvingBookmarkData: data, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else { return nil }
+        _ = url.startAccessingSecurityScopedResource()
+        return url
+    }
+    let ddiURL = resolve("ddiDirBookmark")
+    let pairingURL = resolve("pairingDirBookmark")
+
+    func finish(_ error: String?) -> Never {
+        if let ddiDirectory = ddiURL, let name = info["resultFileName"] as? String, !name.contains("/") {
+            var result: [String: Any] = ["ok": error == nil, "log": log.all]
+            if let error { result["error"] = error }
+            _ = (result as NSDictionary).write(to: ddiDirectory.appendingPathComponent(name), atomically: true)
+        }
+        exit(0)
+    }
+
+    guard let pid = (info["jitPID"] as? NSNumber)?.int32Value, pid > 0 else {
+        finish("The JIT helper wasn't told which app to attach to.")
+    }
+    guard let ddiDirectory = ddiURL, let pairingDirectory = pairingURL else {
+        finish("The JIT helper couldn't open LiveContainer's JIT files.")
+    }
+    let pairing = pairingDirectory.appendingPathComponent("pairingFile.plist")
+    guard FileManager.default.isReadableFile(atPath: pairing.path) else {
+        finish("The JIT helper can't read the pairing file.")
+    }
+    var script: StikJIT.Script = .universal
+    if let value = info["scriptBase64"] as? String, !value.isEmpty { script = .customBase64(value) }
+    let forceScript = (info["forceScript"] as? NSNumber)?.boolValue ?? false
+
+    do {
+        try ddiDirectory.path.withCString { ddi in
+            try StikJIT.enableJIT(targetPID: pid,
+                                  pairingFile: pairing,
+                                  ddiPaths: ddiPaths(ddi),
+                                  script: script,
+                                  forceScript: forceScript,
+                                  preparationProgress: { log.add(describe($0)) },
+                                  progress: { log.add($0) })
+        }
+        finish(nil)
+    } catch {
+        finish(error.localizedDescription)
     }
 }
