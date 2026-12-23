@@ -3,7 +3,7 @@
 # Start builds manually in Codemagic; no automatic triggers, so free minutes aren't spent on every push.
 workflows:
   livecontainer-sidestore:
-    name: LiveContainer+SideStore (built-in StikJIT)
+    name: Union
     instance_type: mac_mini_m2
     max_build_duration: 60
     environment:
@@ -25,5 +25,4 @@ workflows:
         script: |
           sh .github/build_github.sh
     artifacts:
-      - LiveContainer+SideStore.ipa
-      - LiveContainer.ipa
+      - Union.ipa

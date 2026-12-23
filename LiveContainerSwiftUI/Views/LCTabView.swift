@@ -19,6 +19,7 @@ struct LCTabView: View {
     @Environment(\.scenePhase) var scenePhase
     @StateObject var downloadHelper = DownloadHelper()
     @State private var pairingOfferShown = false
+    @ObservedObject private var account = UnionAccount.shared
 
     let pub = NotificationCenter.default.publisher(for: UIScene.didDisconnectNotification)
     
@@ -37,11 +38,11 @@ struct LCTabView: View {
                 }
                 .tag(LCTabIdentifier.apps)
             if DataManager.shared.model.multiLCStatus != 2 {
-                LCTweaksView()
-                    .tabItem{
-                        Label("lc.tabView.tweaks".loc, systemImage: "wrench.and.screwdriver")
+                UnionJITView()
+                    .tabItem {
+                        Label("JIT", systemImage: "bolt.fill")
                     }
-                    .tag(LCTabIdentifier.tweaks)
+                    .tag(LCTabIdentifier.jit)
             }
             
             LCSettingsView()
@@ -53,8 +54,11 @@ struct LCTabView: View {
         .sheet(isPresented: $pairingOfferShown) {
             UnionPairingView()
         }
-        .onChange(of: scenePhase) { phase in
-            if phase == .active { offerPairingAfterSignInIfNeeded() }
+        .sheet(item: $account.question) { question in
+            UnionQuestionView(question: question)
+        }
+        .onChange(of: account.isSignedIn) { signedIn in
+            if signedIn { offerPairingAfterSignInIfNeeded() }
         }
         .downloadAlert(helper: downloadHelper)
         .environmentObject(downloadHelper)
@@ -104,7 +108,6 @@ struct LCTabView: View {
         .task {
             closeDuplicatedWindow()
             applyBuiltInJITLaunchDefaults()
-            LCBuiltInJIT.syncPairingWithSideStore()
             offerPairingAfterSignInIfNeeded()
             checkLastLaunchError()
             checkTeamId()
@@ -124,34 +127,32 @@ struct LCTabView: View {
         }
     }
     
-    /// Union: once someone signs in to SideStore and there is no remote
-    /// pairing file yet, open the one-time pairing sheet (once per account).
+    /// Union: once you sign in to your Apple Account and this iPhone isn't
+    /// paired yet, open the one-time pairing sheet (once per account).
     func offerPairingAfterSignInIfNeeded() {
-        guard DataManager.shared.model.multiLCStatus != 2, !pairingOfferShown else { return }
-        LCBuiltInJIT.syncPairingWithSideStore()
-        guard !UnionPairingService.hasRemotePairingFile else { return }
-        Task.detached(priority: .utility) {
-            guard let appleID = SideStoreAppsModel.activeAppleID() else { return }
-            await MainActor.run {
-                let key = "UnionPairingOfferedFor"
-                guard UserDefaults.standard.string(forKey: key) != appleID else { return }
-                UserDefaults.standard.set(appleID, forKey: key)
-                pairingOfferShown = true
-            }
-        }
+        guard DataManager.shared.model.multiLCStatus != 2, !pairingOfferShown,
+              !UnionDevice.hasPairingFile, let email = UnionKeychain.load()?.email else { return }
+        let key = "UnionPairingOfferedFor"
+        guard UserDefaults.standard.string(forKey: key) != email else { return }
+        UserDefaults.standard.set(email, forKey: key)
+        pairingOfferShown = true
     }
 
     func dispatchURL(url: URL) {
         if url.host?.lowercased() == "enable-jit" {
-            enableJITFromURL(url)
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            if items.contains(where: { $0.name == "pid" }) {
+                enableJITFromURL(url)
+            } else {
+                _ = UnionJIT.shared.handle(url: url)
+            }
+            return
+        }
+        if url.host?.lowercased() == "launch-app", UnionJIT.shared.handle(url: url) {
             return
         }
         repeat {
             if url.isFileURL {
-                sharedModel.selectedTab = .apps
-                break
-            }
-            if url.scheme?.lowercased() == "sidestore" {
                 sharedModel.selectedTab = .apps
                 break
             }

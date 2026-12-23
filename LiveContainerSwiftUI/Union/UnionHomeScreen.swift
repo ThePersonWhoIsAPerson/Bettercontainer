@@ -1,0 +1,510 @@
+//
+//  UnionHomeScreen.swift
+//  LiveContainerSwiftUI
+//
+//  Apps Union installs on the Home Screen with your Apple Account: installing,
+//  keeping them refreshed, and the list under the Union apps. Union keeps the
+//  original .ipa of every app so it can re-sign it before the 7 days run out.
+//
+
+import Foundation
+import SwiftUI
+import UIKit
+
+struct UnionHomeScreenApp: Codable, Identifiable, Hashable {
+    var id: String { bundleID }
+    /// The bundle ID on the Home Screen (original + "." + team ID).
+    var bundleID: String
+    var originalBundleID: String
+    var name: String
+    var version: String
+    var expiresAt: Date?
+    var installedAt: Date
+    var sourceURL: String?
+
+    var daysLeft: Int? {
+        guard let expiresAt else { return nil }
+        return max(0, Int((expiresAt.timeIntervalSinceNow / 86400).rounded(.up)))
+    }
+}
+
+struct UnionTask: Identifiable, Equatable {
+    let id = UUID()
+    var title: String
+    var status: String
+    var progress: Double
+}
+
+struct UnionInstalledApp: Hashable, Identifiable {
+    var id: String { bundleID }
+    let bundleID: String
+    let name: String
+    let debuggable: Bool
+}
+
+enum UnionWorkspace {
+    private static var workspace: NSObject? {
+        (NSClassFromString("LSApplicationWorkspace") as? NSObject.Type)?
+            .perform(NSSelectorFromString("defaultWorkspace"))?.takeUnretainedValue() as? NSObject
+    }
+
+    static func open(bundleID: String) {
+        _ = workspace?.perform(NSSelectorFromString("openApplicationWithBundleID:"), with: bundleID)
+    }
+
+    static func isInstalled(bundleID: String) -> Bool {
+        guard let workspace else { return true }
+        let selector = NSSelectorFromString("applicationIsInstalled:")
+        guard workspace.responds(to: selector) else { return true }
+        typealias Fn = @convention(c) (NSObject, Selector, NSString) -> Bool
+        let fn = unsafeBitCast(workspace.method(for: selector), to: Fn.self)
+        return fn(workspace, selector, bundleID as NSString)
+    }
+
+    private static func get(_ object: NSObject, _ key: String) -> Any? {
+        object.responds(to: NSSelectorFromString(key)) ? object.value(forKey: key) : nil
+    }
+
+    /// Installed user apps; `debuggable` means signed for development (JIT works).
+    static func userApps() -> [UnionInstalledApp] {
+        guard let workspace,
+              workspace.responds(to: NSSelectorFromString("allInstalledApplications")),
+              let apps = workspace.perform(NSSelectorFromString("allInstalledApplications"))?.takeUnretainedValue() as? [NSObject] else { return [] }
+        return apps.compactMap { proxy in
+            guard (get(proxy, "applicationType") as? String) == "User",
+                  let id = get(proxy, "bundleIdentifier") as? String else { return nil }
+            let name = (get(proxy, "localizedName") as? String) ?? id
+            let entitlements = get(proxy, "entitlements") as? [String: Any]
+            return UnionInstalledApp(bundleID: id, name: name, debuggable: entitlements?["get-task-allow"] as? Bool ?? false)
+        }
+        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+}
+
+@MainActor
+final class UnionHomeScreen: ObservableObject {
+    static let shared = UnionHomeScreen()
+    static let unionSourceURL = URL(string: "https://litnis.xyz/union-9gqnov9QjnOY/apps.json")!
+
+    @Published private(set) var apps: [UnionHomeScreenApp] = []
+    @Published private(set) var tasks: [UnionTask] = []
+    @Published var lastError: String?
+    private var icons: [String: UIImage] = [:]
+
+    private static var root: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Union", isDirectory: true)
+    }
+    private static var listURL: URL { root.appendingPathComponent("HomeScreenApps.json") }
+    private static var originals: URL { root.appendingPathComponent("Originals", isDirectory: true) }
+    private static var iconsDir: URL { root.appendingPathComponent("Icons", isDirectory: true) }
+
+    var isBusy: Bool { !tasks.isEmpty }
+
+    private init() { load() }
+
+    // MARK: Storage
+
+    func load() {
+        if let data = try? Data(contentsOf: Self.listURL),
+           let list = try? JSONDecoder().decode([UnionHomeScreenApp].self, from: data) {
+            apps = list.filter { UnionWorkspace.isInstalled(bundleID: $0.bundleID) }
+        }
+    }
+
+    private func save() {
+        try? FileManager.default.createDirectory(at: Self.root, withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(apps) { try? data.write(to: Self.listURL, options: .atomic) }
+    }
+
+    func icon(for app: UnionHomeScreenApp) -> UIImage? {
+        if let icon = icons[app.bundleID] { return icon }
+        let icon = UIImage(contentsOfFile: Self.iconsDir.appendingPathComponent("\(app.originalBundleID).png").path)
+        icons[app.bundleID] = icon
+        return icon
+    }
+
+    func app(forOriginal bundleID: String) -> UnionHomeScreenApp? {
+        apps.first { $0.originalBundleID == bundleID || $0.bundleID == bundleID }
+    }
+
+    func remove(_ app: UnionHomeScreenApp) {
+        apps.removeAll { $0.bundleID == app.bundleID }
+        try? FileManager.default.removeItem(at: Self.originals.appendingPathComponent("\(app.originalBundleID).ipa"))
+        save()
+    }
+
+    // MARK: Install
+
+    /// Downloads (if needed), signs and installs an app on the Home Screen.
+    func install(from url: URL, name: String? = nil) {
+        let task = UnionTask(title: name ?? url.deletingPathExtension().lastPathComponent, status: "Starting…", progress: 0)
+        tasks.append(task)
+        Task {
+            do {
+                let ipa = try await download(url, task: task.id)
+                try await signAndInstall(ipa: ipa, task: task.id, sourceURL: url.isFileURL ? nil : url.absoluteString)
+            } catch {
+                lastError = "\(task.title): \(error.localizedDescription)"
+            }
+            tasks.removeAll { $0.id == task.id }
+        }
+    }
+
+    private func update(_ id: UUID, _ status: String, _ progress: Double) {
+        guard let index = tasks.firstIndex(where: { $0.id == id }) else { return }
+        tasks[index].status = status
+        tasks[index].progress = progress
+    }
+
+    private func download(_ url: URL, task: UUID) async throws -> URL {
+        try FileManager.default.createDirectory(at: Self.originals, withIntermediateDirectories: true)
+        let target = Self.originals.appendingPathComponent("incoming-\(UUID().uuidString).ipa")
+        if url.isFileURL {
+            let accessing = url.startAccessingSecurityScopedResource()
+            defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+            try FileManager.default.copyItem(at: url, to: target)
+            return target
+        }
+        update(task, "Downloading…", 0)
+        let (temp, response) = try await URLSession.shared.download(from: url, delegate: UnionDownloadProgress { [weak self] value in
+            Task { @MainActor in self?.update(task, "Downloading…", value * 0.3) }
+        })
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw UnionError("Download failed (HTTP \(http.statusCode)).")
+        }
+        try FileManager.default.moveItem(at: temp, to: target)
+        return target
+    }
+
+    /// Signs `ipa` for this iPhone and installs it; keeps the .ipa for refreshes.
+    private func signAndInstall(ipa: URL, task: UUID, sourceURL: String?, keepOriginal: Bool = true) async throws {
+        update(task, "Signing in…", 0.3)
+        try await UnionAccount.shared.signInSilentlyIfNeeded()
+        update(task, "Connecting to this iPhone…", 0.35)
+        let account = UnionAccount.shared
+        let signed: URL = try await withCheckedThrowingContinuation { continuation in
+            UnionAccount.queue.async {
+                do {
+                    let device = try UnionDevice.info()
+                    try account.registerDevice(udid: device.udid, name: device.name)
+                    DispatchQueue.main.async { MainActor.assumeIsolated { UnionHomeScreen.shared.update(task, "Signing…", 0.4) } }
+                    let app = try account.sign(app: ipa, udid: device.udid) { value in
+                        DispatchQueue.main.async { MainActor.assumeIsolated { UnionHomeScreen.shared.update(task, "Signing…", 0.4 + value * 0.3) } }
+                    }
+                    continuation.resume(returning: app)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+        defer { try? FileManager.default.removeItem(at: signed.deletingLastPathComponent()) }
+
+        let info = NSDictionary(contentsOf: signed.appendingPathComponent("Info.plist")) as? [String: Any] ?? [:]
+        let bundleID = info["CFBundleIdentifier"] as? String ?? ""
+        let teamSuffix = bundleID.split(separator: ".").last.map(String.init) ?? ""
+        let original = bundleID.hasSuffix(".\(teamSuffix)") ? String(bundleID.dropLast(teamSuffix.count + 1)) : bundleID
+        let name = info["CFBundleDisplayName"] as? String ?? info["CFBundleName"] as? String ?? original
+        let version = info["CFBundleShortVersionString"] as? String ?? ""
+        let expires = Self.profileExpiry(in: signed)
+        if let icon = UIImage.generateIcon(forBundleURL: signed, style: .Original, hasBorder: false),
+           let png = icon.pngData() {
+            try? FileManager.default.createDirectory(at: Self.iconsDir, withIntermediateDirectories: true)
+            try? png.write(to: Self.iconsDir.appendingPathComponent("\(original).png"))
+            icons[bundleID] = icon
+        }
+
+        update(task, "Installing…", 0.7)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            UnionAccount.queue.async {
+                do {
+                    try UnionDevice.install(app: signed) { value in
+                        DispatchQueue.main.async { MainActor.assumeIsolated { UnionHomeScreen.shared.update(task, "Installing…", 0.7 + value * 0.3) } }
+                    }
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+
+        if keepOriginal {
+            let kept = Self.originals.appendingPathComponent("\(original).ipa")
+            if ipa != kept {
+                try? FileManager.default.removeItem(at: kept)
+                try? FileManager.default.moveItem(at: ipa, to: kept)
+            }
+        }
+        // Union refreshing itself isn't listed as a Home Screen app.
+        guard original != "xyz.litnis.union" else { return }
+        let record = UnionHomeScreenApp(bundleID: bundleID, originalBundleID: original, name: name, version: version,
+                                        expiresAt: expires, installedAt: Date(),
+                                        sourceURL: sourceURL ?? app(forOriginal: original)?.sourceURL)
+        apps.removeAll { $0.originalBundleID == original }
+        apps.append(record)
+        apps.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        save()
+    }
+
+    static func profileExpiry(in app: URL) -> Date? {
+        guard let data = try? Data(contentsOf: app.appendingPathComponent("embedded.mobileprovision")),
+              let start = data.range(of: Data("<?xml".utf8)),
+              let end = data.range(of: Data("</plist>".utf8), in: start.lowerBound..<data.endIndex) else { return nil }
+        let plist = try? PropertyListSerialization.propertyList(from: data.subdata(in: start.lowerBound..<end.upperBound), format: nil) as? [String: Any]
+        return plist?["ExpirationDate"] as? Date
+    }
+
+    // MARK: Refresh
+
+    func refresh(_ app: UnionHomeScreenApp) async throws {
+        let ipa = Self.originals.appendingPathComponent("\(app.originalBundleID).ipa")
+        guard FileManager.default.fileExists(atPath: ipa.path) else {
+            throw UnionError("Union doesn't have the original of \(app.name). Install it again from Browse.")
+        }
+        let task = UnionTask(title: app.name, status: "Refreshing…", progress: 0)
+        tasks.append(task)
+        defer { tasks.removeAll { $0.id == task.id } }
+        // Sign a copy; the original stays for next time.
+        let copy = Self.originals.appendingPathComponent("refresh-\(UUID().uuidString).ipa")
+        try FileManager.default.copyItem(at: ipa, to: copy)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        try await signAndInstall(ipa: copy, task: task.id, sourceURL: app.sourceURL, keepOriginal: false)
+    }
+
+    func refreshAll() async {
+        lastError = nil
+        for app in apps {
+            do { try await refresh(app) } catch { lastError = "\(app.name): \(error.localizedDescription)" }
+        }
+    }
+
+    // MARK: Union itself
+
+    /// Days left on Union's own provisioning profile.
+    static var unionDaysLeft: Int? {
+        guard let expiry = profileExpiry(in: Bundle.main.bundleURL) else { return nil }
+        return max(0, Int((expiry.timeIntervalSinceNow / 86400).rounded(.up)))
+    }
+
+    /// Re-signs and reinstalls Union (latest version from its source), which
+    /// renews its 7 days and turns on the increased memory limit. Union closes
+    /// at the end, as iOS replaces it.
+    func refreshUnion() {
+        let task = UnionTask(title: "Union", status: "Checking for the latest version…", progress: 0)
+        tasks.append(task)
+        Task {
+            do {
+                let (data, _) = try await URLSession.shared.data(from: Self.unionSourceURL)
+                let source = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                let app = (source?["apps"] as? [[String: Any]])?.first
+                let latest = (app?["versions"] as? [[String: Any]])?.first
+                guard let link = (latest?["downloadURL"] as? String) ?? (app?["downloadURL"] as? String),
+                      let url = URL(string: link) else { throw UnionError("Could not find Union's download.") }
+                let ipa = try await download(url, task: task.id)
+                try await signAndInstall(ipa: ipa, task: task.id, sourceURL: link, keepOriginal: false)
+                try? FileManager.default.removeItem(at: ipa)
+            } catch {
+                lastError = "Union: \(error.localizedDescription)"
+            }
+            tasks.removeAll { $0.id == task.id }
+        }
+    }
+
+    // MARK: Automatic refresh
+
+    static let autoRefreshKey = "UnionAutoRefreshEnabled"
+    static let autoRefreshDaysKey = "UnionAutoRefreshDays"
+    private static let lastAutoRefreshKey = "UnionAutoRefreshLast"
+
+    /// When Union opens: refresh anything with `days` or fewer left (at most
+    /// every 4 hours). Union itself goes last, since reinstalling closes it.
+    func refreshIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: Self.autoRefreshKey) as? Bool ?? true, !isBusy,
+              UnionKeychain.load() != nil, UnionDevice.hasPairingFile else { return }
+        let days = max(1, defaults.integer(forKey: Self.autoRefreshDaysKey) == 0 ? 2 : defaults.integer(forKey: Self.autoRefreshDaysKey))
+        guard Date().timeIntervalSince1970 - defaults.double(forKey: Self.lastAutoRefreshKey) > 4 * 3600 else { return }
+        let due = apps.filter { ($0.daysLeft ?? Int.max) <= days }
+        let unionDue = (Self.unionDaysLeft ?? Int.max) <= days
+        guard !due.isEmpty || unionDue else { return }
+        defaults.set(Date().timeIntervalSince1970, forKey: Self.lastAutoRefreshKey)
+        Task {
+            for app in due {
+                do { try await refresh(app) } catch { lastError = "\(app.name): \(error.localizedDescription)" }
+            }
+            if unionDue { refreshUnion() }
+        }
+    }
+}
+
+final class UnionDownloadProgress: NSObject, URLSessionTaskDelegate, URLSessionDownloadDelegate {
+    let handler: (Double) -> Void
+    init(_ handler: @escaping (Double) -> Void) { self.handler = handler }
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        handler(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+    }
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+}
+
+// MARK: - List under the Union apps
+
+struct UnionHomeScreenSection: View {
+    @ObservedObject var store = UnionHomeScreen.shared
+    let query: String
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var filtered: [UnionHomeScreenApp] {
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return store.apps }
+        return store.apps.filter {
+            $0.name.localizedCaseInsensitiveContains(trimmed) || $0.originalBundleID.localizedCaseInsensitiveContains(trimmed)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 12) {
+            separator
+            ForEach(store.tasks) { task in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(task.title).font(.system(size: 15, weight: .semibold))
+                        Spacer()
+                        Text(task.status).font(.footnote).foregroundColor(.secondary)
+                    }
+                    ProgressView(value: task.progress)
+                }
+                .padding(14)
+                .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color("AppBannerBG")))
+            }
+            if let error = store.lastError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote)
+                    .foregroundColor(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .onTapGesture { store.lastError = nil }
+            }
+            if filtered.isEmpty && store.tasks.isEmpty {
+                Text("Apps you add to the Home Screen from Browse appear here. Union keeps them signed and refreshed.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            ForEach(filtered) { app in
+                UnionHomeScreenAppRow(app: app, icon: store.icon(for: app))
+            }
+        }
+        .padding(.horizontal)
+        .padding(.bottom)
+        .onAppear {
+            store.load()
+            store.refreshIfNeeded()
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                store.load()
+                store.refreshIfNeeded()
+            }
+        }
+    }
+
+    private var separator: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                line
+                Label("On your Home Screen", systemImage: "iphone")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.secondary)
+                    .fixedSize()
+                line
+            }
+            HStack {
+                Text("Home Screen Apps")
+                    .font(.system(.title3).bold())
+                Spacer()
+                if store.isBusy {
+                    ProgressView().padding(.trailing, 6)
+                } else if !store.apps.isEmpty {
+                    Button {
+                        Task { await store.refreshAll() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .accessibilityLabel("Refresh All Apps")
+                    .padding(.trailing, 6)
+                }
+                Button {
+                    withAnimation { DataManager.shared.model.selectedTab = .browse }
+                } label: {
+                    Label("Get Apps", systemImage: "bag")
+                        .font(.system(size: 14, weight: .semibold))
+                }
+            }
+        }
+        .padding(.top, 8)
+    }
+
+    private var line: some View {
+        Rectangle().fill(Color.secondary.opacity(0.35)).frame(height: 1)
+    }
+}
+
+private struct UnionHomeScreenAppRow: View {
+    let app: UnionHomeScreenApp
+    let icon: UIImage?
+    @ObservedObject private var jit = UnionJIT.shared
+
+    private var expiryText: String {
+        guard let days = app.daysLeft else { return app.version }
+        let expiry = days == 0 ? "Expired" : days == 1 ? "Expires in 1 day" : "Expires in \(days) days"
+        return app.version.isEmpty ? expiry : "\(app.version) • \(expiry)"
+    }
+
+    private var expiryColor: Color {
+        guard let days = app.daysLeft else { return .secondary }
+        return days <= 1 ? .red : days <= 2 ? .orange : .secondary
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Group {
+                if let icon { Image(uiImage: icon).resizable() } else { Image("DefaultIcon").resizable() }
+            }
+            .scaledToFill()
+            .frame(width: 60, height: 60)
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(app.name).font(.system(size: 16, weight: .bold)).lineLimit(1)
+                Text(app.originalBundleID).font(.system(size: 12)).foregroundColor(.secondary).lineLimit(1)
+                Text(expiryText).font(.system(size: 12, weight: .medium)).foregroundColor(expiryColor).lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Button {
+                UnionWorkspace.open(bundleID: app.bundleID)
+            } label: {
+                Text("Open")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(.accentColor)
+                    .padding(.horizontal, 18)
+                    .frame(minWidth: 76, minHeight: 32)
+                    .background(Capsule().fill(Color(.tertiarySystemFill)))
+            }
+            .buttonStyle(BasicButtonStyle())
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color("AppBannerBG")))
+        .contextMenu {
+            Button { UnionWorkspace.open(bundleID: app.bundleID) } label: { Label("Open", systemImage: "arrow.up.forward.app") }
+            Button { jit.enable(bundleID: app.bundleID, name: app.name) } label: { Label("Open with JIT", systemImage: "bolt.fill") }
+            Button {
+                Task {
+                    do { try await UnionHomeScreen.shared.refresh(app) }
+                    catch { UnionHomeScreen.shared.lastError = "\(app.name): \(error.localizedDescription)" }
+                }
+            } label: { Label("Refresh", systemImage: "arrow.clockwise") }
+            Button { UIPasteboard.general.string = app.bundleID } label: { Label("Copy Bundle ID", systemImage: "doc.on.doc") }
+            Button(role: .destructive) { UnionHomeScreen.shared.remove(app) } label: { Label("Stop Refreshing", systemImage: "xmark.circle") }
+        }
+    }
+}

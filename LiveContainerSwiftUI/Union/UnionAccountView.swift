@@ -1,0 +1,181 @@
+//
+//  UnionAccountView.swift
+//  LiveContainerSwiftUI
+//
+//  Settings → Account & Signing: Union's own Apple Account sign-in, anisette
+//  choice, Union's own expiry, and automatic refresh. Plus the two-factor and
+//  certificate prompts the engine asks for.
+//
+
+import SwiftUI
+
+struct UnionAccountSection: View {
+    @ObservedObject private var account = UnionAccount.shared
+    @ObservedObject private var store = UnionHomeScreen.shared
+    @State private var email = ""
+    @State private var password = ""
+    @State private var error: String?
+    @AppStorage(UnionHomeScreen.autoRefreshKey) private var autoRefresh = true
+    @AppStorage(UnionHomeScreen.autoRefreshDaysKey) private var autoRefreshDays = 2
+
+    var body: some View {
+        Group {
+            Section {
+                switch account.state {
+                case .signedIn(let email, let name, let team):
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(name.isEmpty ? email : name).font(.headline)
+                        Text(email).font(.subheadline).foregroundColor(.secondary)
+                        if !team.isEmpty { Text(team).font(.caption).foregroundColor(.secondary) }
+                    }
+                    Button("Sign Out", role: .destructive) { account.signOut() }
+                case .signingIn:
+                    HStack(spacing: 10) { ProgressView(); Text("Signing in…") }
+                default:
+                    if let saved = UnionKeychain.load() {
+                        Text(saved.email)
+                        Button("Sign In Again") {
+                            Task { await run { try await account.signInSilentlyIfNeeded() } }
+                        }
+                        Button("Use Another Account", role: .destructive) { account.signOut() }
+                    } else {
+                        TextField("Apple Account email", text: $email)
+                            .textContentType(.username)
+                            .keyboardType(.emailAddress)
+                            .autocapitalization(.none)
+                            .disableAutocorrection(true)
+                        SecureField("Password", text: $password)
+                            .textContentType(.password)
+                        Button("Sign In") {
+                            Task { await run { try await account.signIn(email: email, password: password) } }
+                        }
+                        .disabled(email.isEmpty || password.isEmpty || !account.isEngineAvailable)
+                    }
+                }
+                if let error {
+                    Text(error).font(.footnote).foregroundColor(.orange)
+                }
+            } header: {
+                Text("Apple Account")
+            } footer: {
+                Text("Union signs apps with a free Apple Account, by itself. Your password is kept in this iPhone's keychain and only sent to Apple. Union also uses this certificate for apps it runs without JIT.")
+            }
+
+            Section {
+                Picker("Anisette", selection: $account.anisetteMode) {
+                    ForEach(UnionAnisetteMode.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                if account.anisetteMode == .server {
+                    TextField("Server", text: $account.anisetteURL)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .keyboardType(.URL)
+                } else if !UnionOnDeviceAnisette.isAvailable {
+                    Text("On-device anisette isn't included in this build.").font(.footnote).foregroundColor(.orange)
+                }
+            } header: {
+                Text("Anisette")
+            } footer: {
+                Text(account.anisetteMode == .server
+                     ? "Apple needs anisette data to sign in. The default server is litnis.xyz (yours)."
+                     : "On-device anisette makes it on this iPhone with Apple's own libraries (downloaded once from Apple, about 2 MB). If Apple rejects it, switch back to Anisette Server.")
+            }
+
+            Section {
+                HStack {
+                    Text("Union")
+                    Spacer()
+                    if let days = UnionHomeScreen.unionDaysLeft {
+                        Text(days == 1 ? "Expires in 1 day" : "Expires in \(days) days")
+                            .foregroundColor(days <= 2 ? .orange : .secondary)
+                    }
+                }
+                Button("Refresh Union Now") { store.refreshUnion() }
+                    .disabled(store.isBusy || !account.isEngineAvailable)
+                Toggle("Refresh Apps Automatically", isOn: $autoRefresh)
+                if autoRefresh {
+                    Stepper(value: $autoRefreshDays, in: 1...6) {
+                        Text(autoRefreshDays == 1 ? "When 1 day is left" : "When \(autoRefreshDays) days are left")
+                    }
+                }
+            } header: {
+                Text("Refreshing")
+            } footer: {
+                Text("When you open Union, it re-signs anything about to expire, Union included (Union closes when it replaces itself). Refreshing Union also turns on the increased memory limit for it. Needs this iPhone paired and LocalDevVPN connected.")
+            }
+        }
+    }
+
+    private func run(_ body: @escaping () async throws -> Void) async {
+        error = nil
+        do { try await body() } catch { self.error = error.localizedDescription }
+    }
+}
+
+struct UnionQuestionView: View {
+    let question: UnionQuestion
+    @State private var code = ""
+    @State private var selected: Set<String> = []
+
+    var body: some View {
+        NavigationView {
+            Form {
+                switch question.kind {
+                case .twoFactor(let sms, let numbers, let lastError):
+                    Section {
+                        TextField("6-digit code", text: $code)
+                            .keyboardType(.numberPad)
+                            .textContentType(.oneTimeCode)
+                            .font(.system(.title2, design: .monospaced))
+                        Button("Verify") { question.answer(["action": "code", "code": code]) }
+                            .disabled(code.count < 6)
+                    } header: {
+                        Text(sms ? "Code sent by text message" : "Code sent to your devices")
+                    } footer: {
+                        if let lastError { Text(lastError).foregroundColor(.orange) }
+                    }
+                    Section {
+                        Button("Send Code Again") { question.answer(["action": "resend"]) }
+                        Button("Send to My Devices") { question.answer(["action": "devices"]) }
+                        ForEach(numbers, id: \.self) { number in
+                            Button("Text \(number.number)") { question.answer(["action": "sms", "id": number.id]) }
+                        }
+                    }
+                case .revokeCertificates(let certificates):
+                    Section {
+                        ForEach(certificates, id: \.self) { cert in
+                            Button {
+                                if selected.contains(cert.serial) { selected.remove(cert.serial) } else { selected.insert(cert.serial) }
+                            } label: {
+                                HStack {
+                                    Text(cert.name).foregroundColor(.primary)
+                                    Spacer()
+                                    if selected.contains(cert.serial) { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    } header: {
+                        Text("Too many certificates")
+                    } footer: {
+                        Text("Free accounts can have only a few signing certificates. Pick one to revoke; apps signed with it (for example by another sideloader) will need to be refreshed there.")
+                    }
+                    Section {
+                        Button("Revoke and Continue", role: .destructive) {
+                            question.answer(["revoke": Array(selected)])
+                        }
+                        .disabled(selected.isEmpty)
+                    }
+                }
+            }
+            .navigationTitle("Apple Account")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("lc.common.cancel".loc) { question.answer(nil) }
+                }
+            }
+        }
+        .interactiveDismissDisabled()
+    }
+}

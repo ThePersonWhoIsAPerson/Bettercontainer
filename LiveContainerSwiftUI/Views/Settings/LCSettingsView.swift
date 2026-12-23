@@ -44,7 +44,6 @@ struct LCSettingsView: View {
     @State private var certificateDataFound = false
     
     @StateObject private var certificateImportAlert = YesNoHelper()
-    @StateObject private var certificateImportFromBuiltInSideStoreAlert = YesNoHelper()
     @StateObject private var certificateRemoveAlert = YesNoHelper()
     @StateObject private var certificateImportFileAlert = AlertHelper<URL>()
     @StateObject private var certificateImportPasswordAlert = InputHelper()
@@ -71,8 +70,6 @@ struct LCSettingsView: View {
     @AppStorage("LCCellularJITOnShortcutName", store: LCUtils.appGroupUserDefault) var cellularJITOnShortcutName = LCBuiltInJIT.defaultCellularOnShortcutName
     @State private var cellularJITHelpShown = false
     @State private var pairingSheetShown = false
-    @AppStorage(UnionAutoRefreshManager.enabledKey) var autoRefreshEnabled = true
-    @AppStorage(UnionAutoRefreshManager.daysKey) var autoRefreshDays = 2
     
     @State var store : Store = .Unknown
     
@@ -117,6 +114,12 @@ struct LCSettingsView: View {
                 Section {
                     settingsRow("Apps & Launching", icon: "square.stack.3d.up.fill", color: .purple,
                                 subtitle: "Multitasking, signing, hiding") { appsPage }
+                    if sharedModel.multiLCStatus != 2 {
+                        settingsRow("Tweaks", icon: "wrench.and.screwdriver.fill", color: .teal,
+                                    subtitle: "Tweaks loaded into apps") {
+                            LCTweakFolderView(baseUrl: LCPath.tweakPath, isRoot: true)
+                        }
+                    }
                     settingsRow("Permissions", icon: "hand.raised.fill", color: .green,
                                 subtitle: "What each app may use") {
                         LCAppPermissionsView()
@@ -209,18 +212,6 @@ struct LCSettingsView: View {
         } message: {
             Text("lc.settings.removeCertificateDesc".loc)
         }
-        .alert("lc.settings.importCertFromBuiltinSideStore".loc, isPresented: $certificateImportFromBuiltInSideStoreAlert.show) {
-            Button {
-                certificateImportFromBuiltInSideStoreAlert.close(result: true)
-            } label: {
-                Text("lc.common.ok".loc)
-            }
-            Button("lc.common.cancel".loc, role: .cancel) {
-                certificateImportFromBuiltInSideStoreAlert.close(result: false)
-            }
-        } message: {
-            Text("lc.settings.importCertFromBuiltinSideStoreDesc".loc)
-        }
         .betterFileImporter(isPresented: $certificateImportFileAlert.show, types: [.p12], multiple: false, callback: { fileUrls in
             certificateImportFileAlert.close(result: fileUrls[0])
         }, onDismiss: {
@@ -283,9 +274,12 @@ struct LCSettingsView: View {
 
     private var pairingSummary: String {
         let fm = FileManager.default
-        if fm.isReadableFile(atPath: LCBuiltInJIT.sideStoreRemotePairingURL.path) { return "Remote, shared" }
-        if fm.isReadableFile(atPath: LCBuiltInJIT.sideStoreLockdownPairingURL.path) { return "Lockdown, shared" }
-        if builtInJITHasPairingFile { return "Imported" }
+        guard fm.isReadableFile(atPath: LCBuiltInJIT.pairingFileURL.path) else { return "Missing" }
+        switch LCBuiltInJIT.pairingKind(at: LCBuiltInJIT.pairingFileURL) {
+        case "remote": return "Paired"
+        case "lockdown": return "Imported"
+        default: return builtInJITHasPairingFile ? "Imported" : "Missing"
+        }
         return "Missing"
     }
 
@@ -322,7 +316,7 @@ struct LCSettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Union")
                         .font(.system(size: 22, weight: .bold))
-                    Text("LiveContainer + SideStore + StikDebug")
+                    Text("Apps, Home Screen signing and JIT in one")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
@@ -356,30 +350,8 @@ struct LCSettingsView: View {
 
     private var accountPage: some View {
         Form {
-                Section {
-                    Button {
-                        LCUtils.openSideStore()
-                    } label: {
-                        Label("Open SideStore", systemImage: "arrow.up.forward.app")
-                    }
-                } header: {
-                    Text("Apple Account")
-                } footer: {
-                    Text("Sign in, install and refresh Home Screen apps in SideStore. Union reads the certificate from SideStore so both sign with the same one.")
-                }
-                Section {
-                    Toggle(isOn: $autoRefreshEnabled) {
-                        Text("Refresh Apps Automatically")
-                    }
-                    if autoRefreshEnabled {
-                        Stepper(value: $autoRefreshDays, in: 1...6) {
-                            Text(autoRefreshDays == 1 ? "When 1 day is left" : "When \(autoRefreshDays) days are left")
-                        }
-                    }
-                } header: {
-                    Text("Automatic Refresh")
-                } footer: {
-                    Text("When you open Union and a Home Screen app is about to expire, Union refreshes all your apps in the background. For refreshes while Union is closed, add the Refresh All Apps action to a daily automation in the Shortcuts app.")
+                if sharedModel.multiLCStatus != 2 {
+                    UnionAccountSection()
                 }
                 if sharedModel.multiLCStatus != 2 {
                     Section{
@@ -396,18 +368,6 @@ struct LCSettingsView: View {
                                 Text("lc.settings.removeCertificate".loc)
                             }
                         }
-                        if store == .AltStore || store == .SideStore {
-                            Button {
-                                Task{ await importCertificateFromSideStore() }
-                            } label: {
-                                if certificateDataFound {
-                                    Text("lc.settings.refreshCertificateFromStore %@".localizeWithFormat(storeName))
-                                } else {
-                                    Text("lc.settings.importCertificateFromStore %@".localizeWithFormat(storeName))
-                                }
-                            }
-                        }
-                        
                         NavigationLink {
                             LCJITLessDiagnoseView()
                         } label: {
@@ -462,12 +422,12 @@ struct LCSettingsView: View {
                     Button {
                         pairingSheetShown = true
                     } label: {
-                        Label(UnionPairingService.hasRemotePairingFile ? "Pair Again" : "Pair This iPhone", systemImage: "link.badge.plus")
+                        Label(UnionDevice.hasPairingFile ? "Pair Again" : "Pair This iPhone", systemImage: "link.badge.plus")
                     }
                 } header: {
-                    Text("Shared pairing")
+                    Text("Pairing")
                 } footer: {
-                    Text("Union makes the pairing file on this iPhone, no computer needed, and uses it for both SideStore and StikJIT. You can also import one below.")
+                    Text("Union makes the pairing file on this iPhone, no computer needed. It's used to install and refresh Home Screen apps and to enable JIT. You can also import one below.")
                 }
                 Section {
                     if JITEnabler == .SideJITServer || JITEnabler == .JITStreamerEBLegacy {
@@ -635,7 +595,7 @@ struct LCSettingsView: View {
     private var aboutPage: some View {
         Form {
                 Section {
-                    Text("Union combines LiveContainer, SideStore and StikDebug into one app.")
+                    Text("Union runs apps inside itself, signs and refreshes apps on your Home Screen with your Apple Account, and enables JIT for both, all by itself. Built on LiveContainer, isideload and StikDebug.")
                         .font(.subheadline)
                 } header: {
                     Text("Union")
@@ -700,11 +660,6 @@ struct LCSettingsView: View {
                             exportDyld()
                         } label: {
                             Text("Export Dyld")
-                        }
-                        Button {
-                            Task { await nukeSideStore() }
-                        } label: {
-                            Text("Nuke SideStore")
                         }
                         Button {
                             exportMainBundle()
@@ -857,77 +812,7 @@ struct LCSettingsView: View {
         UserDefaults.standard.set(LCSharedUtils.appGroupID(), forKey: "LCAppGroupID")
     }
     
-    func importCertificateFromSideStore() async {
-        if UserDefaults.sideStoreExist() {
-            if let ans = await certificateImportFromBuiltInSideStoreAlert.open(), ans {
-                let query: [String: Any] = [
-                    kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrAccount as String: "signingCertificate",
-                    kSecReturnData as String: true,
-                    kSecMatchLimit as String: kSecMatchLimitOne,
-                    kSecAttrService as String: "xyz.litnis.union",
-                    kSecAttrSynchronizable as String: kSecAttrSynchronizableAny
-                ]
-                
-                var item: CFTypeRef?
-                let status = SecItemCopyMatching(query as CFDictionary, &item)
-                
-                guard status == errSecSuccess else {
-                    if status == errSecItemNotFound {
-                        errorInfo = "lc.settings.importCertFromBuiltinSideStore.certNotFounndErr".loc
-                        errorShow = true
-                    } else {
-                        errorInfo = "Keychain read error: \(status)"
-                        errorShow = true
-                    }
-                    return
-                }
-                
-                guard let data = item as? Data else {
-                    errorInfo = "Failed to decode certificate data"
-                    errorShow = true
-                    return
-                }
-                
-                let passwordQuery: [String: Any] = [
-                    kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrAccount as String: "signingCertificatePassword",
-                    kSecReturnData as String: true,
-                    kSecMatchLimit as String: kSecMatchLimitOne,
-                    kSecAttrService as String: "xyz.litnis.union",
-                    kSecAttrSynchronizable as String: kSecAttrSynchronizableAny
-                ]
-                
-                var passwordItem: CFTypeRef?
-                let passwordStatus = SecItemCopyMatching(passwordQuery as CFDictionary, &passwordItem)
-                var password = ""
-                if passwordStatus == errSecSuccess,
-                   let passwordData = passwordItem as? Data,
-                   let pwd = String(data: passwordData, encoding: .utf8) {
-                    password = pwd
-                }
-                
-                onSideStoreCertificateCallback(certificateData: data, password: password)
-                
-                return
-            }
-        }
-        
-        let storeScheme : String
-        if store == .AltStore {
-            storeScheme = "altstore-classic"
-        } else {
-            storeScheme = "sidestore"
-        }
-        
-        guard let url = URL(string: "\(storeScheme.lowercased())://certificate?callback_template=union%3A%2F%2Fcertificate%3Fcert%3D%24%28BASE64_CERT%29%26password%3D%24%28PASSWORD%29") else {
-            errorInfo = "Failed to initialize certificate import URL."
-            errorShow = true
-            return
-        }
-        await UIApplication.shared.open(url)
-    }
-    func onSideStoreCertificateCallback(certificateData: Data, password: String) {
+    func onCertificateCallback(certificateData: Data, password: String) {
         LCUtils.appGroupUserDefault.set(certificateData, forKey: "LCCertificateData")
         LCUtils.appGroupUserDefault.set(password, forKey: "LCCertificatePassword")
         LCUtils.appGroupUserDefault.set(NSDate.now, forKey: "LCCertificateUpdateDate")
@@ -945,20 +830,6 @@ struct LCSettingsView: View {
         certificateDataFound = false
 
         UserDefaults.standard.set(nil, forKey: "LCAppGroupID")
-    }
-    
-    func nukeSideStore() async {
-        guard let doRemove = await certificateRemoveAlert.open(), doRemove else {
-            return
-        }
-        do {
-            let fm = FileManager.default
-            let sidestoreAppGroupURL = LCPath.lcGroupDocPath.deletingLastPathComponent()
-            try fm.removeItem(at: sidestoreAppGroupURL.appendingPathComponent("Database"))
-            try fm.removeItem(at: sidestoreAppGroupURL.appendingPathComponent("Apps"))
-        } catch {
-            print("wtf \(error)")
-        }
     }
     
     func exportDyld() {
@@ -983,7 +854,7 @@ struct LCSettingsView: View {
                       let certData = Data(base64Encoded: encodedCert)
                 else { return }
                 
-                onSideStoreCertificateCallback(certificateData: certData, password: password)
+                onCertificateCallback(certificateData: certData, password: password)
                 
             }
         }
@@ -1054,7 +925,7 @@ extension LCSettingsView {
             Text("JIT Logs")
         }
         Toggle(isOn: $cellularJITShortcutEnabled) {
-            Text("Cellular: use SideStore's data shortcuts")
+            Text("Cellular: use mobile data shortcuts")
         }
         if cellularJITShortcutEnabled {
             HStack {
@@ -1082,7 +953,7 @@ extension LCSettingsView {
                 Button("lc.common.ok".loc, role: .cancel) { }
             } message: {
                 Text("""
-                Without Wi-Fi, LiveContainer runs "\(cellularJITOffShortcutName)", attaches JIT, then runs "\(cellularJITOnShortcutName)". These are the same shortcuts SideStore's Cellular Refresh uses, so if that works, this does too. Mobile data is off for a few seconds. Keep LocalDevVPN connected.
+                Without Wi-Fi, LiveContainer runs "\(cellularJITOffShortcutName)", attaches JIT, then runs "\(cellularJITOnShortcutName)". Mobile data is off for a few seconds. Keep LocalDevVPN connected.
                 """)
             }
         }

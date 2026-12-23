@@ -141,9 +141,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 .animation(searchContext.isTyping ? nil : .easeInOut, value: filteredApps)
 
                 if sharedModel.multiLCStatus != 2 {
-                    LCSideStoreAppsSection(query: searchContext.debouncedQuery) {
-                        LCUtils.openSideStore(delegate: self)
-                    }
+                    UnionHomeScreenSection(query: searchContext.debouncedQuery)
                 }
 
                 VStack {
@@ -240,9 +238,6 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                     }
                 }
                 ToolbarItem(placement: .topBarLeading) {
-                    // Union: SideStore is part of the app now (Browse, the
-                    // Home Screen Apps section and Settings), not a separate
-                    // place to jump to.
                     Button("Help", systemImage: "questionmark") {
                         helpPresent = true
                     }
@@ -1006,10 +1001,6 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             }
         }
         
-        if appFound == nil && bundleId == "builtinSideStore" {
-            appFound = LCAppModel(appInfo: BuiltInSideStoreAppInfo.shared)
-        }
-        
         if isFoundAppLocked && !sharedModel.isHiddenAppUnlocked {
             do {
                 let result = try await LCUtils.authenticateUser()
@@ -1181,12 +1172,6 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     func handleURL(url : URL) {
         if url.isFileURL {
             Task { await installFromUrl(urlStr: url.absoluteString) }
-            return
-        }
-        
-        if url.scheme == "sidestore" && UserDefaults.sideStoreExist() {
-            UserDefaults.standard.setValue(url.absoluteString, forKey: "launchAppUrlScheme")
-            LCUtils.openSideStore(delegate: self)
             return
         }
         

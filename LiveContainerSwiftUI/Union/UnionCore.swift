@@ -1,0 +1,582 @@
+//
+//  UnionCore.swift
+//  LiveContainerSwiftUI
+//
+//  Union's own sideloading: the Apple Account, this iPhone, and on-device
+//  anisette, all inside Union.
+//
+//  - Union Engine (libUnionEngine.dylib, Rust/isideload): sign-in, two-factor,
+//    certificates, App IDs, device registration, signing.
+//  - Union Device (libUnionPairing.dylib, StikDebug's idevice library):
+//    pairing, installing over the RemotePairing tunnel, launching for JIT.
+//  - UnionAnisette.framework (AnisetteKit): optional on-device anisette.
+//
+
+import Foundation
+import Network
+import Security
+import SwiftUI
+import UIKit
+import Compression
+
+// MARK: - Libraries
+
+enum UnionLibrary {
+    private static func open(_ relativePath: String) -> UnsafeMutableRawPointer? {
+        guard let frameworks = Bundle.main.privateFrameworksPath else { return nil }
+        return dlopen((frameworks as NSString).appendingPathComponent(relativePath), RTLD_NOW | RTLD_LOCAL)
+    }
+
+    static let engine = open("libUnionEngine.dylib")
+    static let device = open("libUnionPairing.dylib")
+    static let anisette = open("UnionAnisette.framework/UnionAnisette")
+
+    static func symbol<T>(_ handle: UnsafeMutableRawPointer?, _ name: String, as: T.Type) -> T? {
+        guard let handle, let sym = dlsym(handle, name) else { return nil }
+        return unsafeBitCast(sym, to: T.self)
+    }
+
+    /// Reads a malloc'd C string as JSON and frees it.
+    static func json(_ pointer: UnsafeMutablePointer<CChar>?, free release: (UnsafeMutablePointer<CChar>) -> Void = { Darwin.free($0) }) -> [String: Any] {
+        guard let pointer else { return ["ok": false, "error": "No answer"] }
+        defer { release(pointer) }
+        let text = String(cString: pointer)
+        return (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]) ?? ["ok": false, "error": text]
+    }
+}
+
+struct UnionError: LocalizedError {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+// MARK: - This iPhone (RemotePairing tunnel)
+
+enum UnionDevice {
+    /// LocalDevVPN's loopback address, the same one StikJIT uses.
+    static let host = "10.7.0.1"
+
+    private typealias InfoFn = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, UInt16) -> UnsafeMutablePointer<CChar>?
+    private typealias InstallProgress = @convention(c) (Double, UnsafeMutableRawPointer?) -> Void
+    private typealias InstallFn = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, UInt16, UnsafePointer<CChar>, InstallProgress?, UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
+    private typealias LaunchFn = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, UInt16, UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+    private typealias FinishFn = @convention(c) (Int32) -> Void
+
+    static var pairingFile: URL { LCBuiltInJIT.pairingFileURL }
+    static var hasPairingFile: Bool { FileManager.default.isReadableFile(atPath: pairingFile.path) }
+
+    private static func requirePairing() throws {
+        guard hasPairingFile else {
+            throw UnionError("Pair this iPhone first (Settings → Pairing & JIT → Pair This iPhone).")
+        }
+    }
+
+    /// RemotePairing port, found over Bonjour on the loopback interface.
+    static func port() -> UInt16 { UnionRemotePairingPort.resolve() }
+
+    static func info() throws -> (udid: String, name: String) {
+        try requirePairing()
+        guard let fn = UnionLibrary.symbol(UnionLibrary.device, "union_device_info", as: InfoFn.self) else {
+            throw UnionError("This build of Union is missing its device component.")
+        }
+        let result = UnionLibrary.json(pairingFile.path.withCString { pairing in
+            host.withCString { fn(pairing, $0, port()) }
+        })
+        guard result["ok"] as? Bool == true, let udid = result["udid"] as? String else {
+            throw UnionError(result["error"] as? String ?? "Could not reach this iPhone.")
+        }
+        return (udid, result["name"] as? String ?? "iPhone")
+    }
+
+    private final class ProgressBox {
+        let handler: (Double) -> Void
+        init(_ handler: @escaping (Double) -> Void) { self.handler = handler }
+    }
+
+    static func install(app: URL, progress: @escaping (Double) -> Void) throws {
+        try requirePairing()
+        guard let fn = UnionLibrary.symbol(UnionLibrary.device, "union_device_install", as: InstallFn.self) else {
+            throw UnionError("This build of Union is missing its device component.")
+        }
+        let box = Unmanaged.passRetained(ProgressBox(progress))
+        defer { box.release() }
+        let error = pairingFile.path.withCString { pairing in
+            host.withCString { hostPtr in
+                app.path.withCString { appPtr in
+                    fn(pairing, hostPtr, port(), appPtr, { value, ctx in
+                        guard let ctx else { return }
+                        Unmanaged<ProgressBox>.fromOpaque(ctx).takeUnretainedValue().handler(value)
+                    }, box.toOpaque())
+                }
+            }
+        }
+        if let error {
+            defer { free(error) }
+            throw UnionError(String(cString: error))
+        }
+    }
+
+    static func launchSuspended(bundleID: String) throws -> Int32 {
+        try requirePairing()
+        guard let fn = UnionLibrary.symbol(UnionLibrary.device, "union_device_launch_suspended", as: LaunchFn.self) else {
+            throw UnionError("This build of Union is missing its device component.")
+        }
+        let result = UnionLibrary.json(pairingFile.path.withCString { pairing in
+            host.withCString { hostPtr in bundleID.withCString { fn(pairing, hostPtr, port(), $0) } }
+        })
+        guard result["ok"] as? Bool == true, let pid = result["pid"] as? Int else {
+            throw UnionError(result["error"] as? String ?? "Could not launch the app.")
+        }
+        return Int32(pid)
+    }
+
+    static func finishLaunch(pid: Int32) {
+        UnionLibrary.symbol(UnionLibrary.device, "union_device_launch_finish", as: FinishFn.self)?(pid)
+    }
+}
+
+/// Finds the RemotePairing port the way StikDebug does (Bonjour, preferring
+/// the loopback interface), falling back to 49152.
+final class UnionRemotePairingPort {
+    private static var cached: UInt16?
+    private let queue = DispatchQueue(label: "union.remotepairing.port")
+    private let done = DispatchSemaphore(value: 0)
+    private var browser: NWBrowser?
+    private var connection: NWConnection?
+    private var found: UInt16?
+
+    static func resolve(timeout: TimeInterval = 3) -> UInt16 {
+        if let cached { return cached }
+        let worker = UnionRemotePairingPort()
+        worker.queue.async { worker.start() }
+        _ = worker.done.wait(timeout: .now() + timeout)
+        let port = worker.queue.sync { () -> UInt16? in
+            worker.browser?.cancel(); worker.connection?.cancel()
+            return worker.found
+        }
+        if let port { cached = port }
+        return port ?? 49152
+    }
+
+    private func start() {
+        let parameters = NWParameters.tcp
+        parameters.includePeerToPeer = true
+        let browser = NWBrowser(for: .bonjour(type: "_remotepairing._tcp", domain: "local."), using: parameters)
+        self.browser = browser
+        browser.browseResultsChangedHandler = { [weak self] results, _ in
+            guard let self, self.connection == nil else { return }
+            let candidates = results.filter { if case .service = $0.endpoint { return true }; return false }
+            guard let pick = candidates.first(where: { $0.interfaces.contains { $0.name.hasPrefix("lo") } }) ?? candidates.first else { return }
+            let connection = NWConnection(to: pick.endpoint, using: parameters)
+            self.connection = connection
+            connection.stateUpdateHandler = { [weak self, weak connection] state in
+                guard let self, let connection else { return }
+                if case .ready = state,
+                   case let .hostPort(_, port)? = connection.currentPath?.remoteEndpoint {
+                    self.found = port.rawValue
+                    self.done.signal()
+                }
+            }
+            connection.start(queue: self.queue)
+        }
+        browser.start(queue: queue)
+    }
+}
+
+// MARK: - Keychain
+
+enum UnionKeychain {
+    private static let service = "xyz.litnis.union.account"
+
+    static func save(email: String, password: String) {
+        delete()
+        let item: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: email,
+            kSecValueData as String: Data(password.utf8),
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        SecItemAdd(item as CFDictionary, nil)
+    }
+
+    static func load() -> (email: String, password: String)? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecReturnAttributes as String: true,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let item = result as? [String: Any],
+              let email = item[kSecAttrAccount as String] as? String,
+              let data = item[kSecValueData as String] as? Data else { return nil }
+        return (email, String(decoding: data, as: UTF8.self))
+    }
+
+    static func delete() {
+        SecItemDelete([kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service] as CFDictionary)
+    }
+}
+
+// MARK: - On-device anisette
+
+enum UnionOnDeviceAnisette {
+    private typealias HeadersFn = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+    private typealias ResetFn = @convention(c) (UnsafePointer<CChar>) -> Void
+
+    static var isAvailable: Bool { UnionLibrary.anisette != nil }
+
+    private static var root: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Union/Anisette", isDirectory: true)
+    }
+    static var libraries: URL { root.appendingPathComponent("lib", isDirectory: true) }
+    static var provisioning: URL { root.appendingPathComponent("provisioning", isDirectory: true) }
+
+    /// A stable identifier for this install (lowercase on the wire).
+    static var identifier: String {
+        let key = "UnionAnisetteIdentifier"
+        if let value = UserDefaults.standard.string(forKey: key) { return value }
+        let value = UUID().uuidString
+        UserDefaults.standard.set(value, forKey: key)
+        return value
+    }
+
+    static let requiredLibraries = ["libCoreADI.so", "libstoreservicescore.so"]
+    static var librariesReady: Bool {
+        requiredLibraries.allSatisfy { FileManager.default.fileExists(atPath: libraries.appendingPathComponent($0).path) }
+    }
+
+    /// Downloads only Apple's two ADI libraries out of Apple's own Android
+    /// Apple Music package (about 2.3 MB, using range requests).
+    static func downloadLibraries() throws {
+        if librariesReady { return }
+        let apk = URL(string: "https://apps.mzstatic.com/content/android-apple-music-apk/applemusic.apk")!
+        func fetch(_ range: ClosedRange<Int>) throws -> Data {
+            var request = URLRequest(url: apk)
+            request.setValue("bytes=\(range.lowerBound)-\(range.upperBound)", forHTTPHeaderField: "Range")
+            request.timeoutInterval = 60
+            var result: Result<Data, Error> = .failure(UnionError("Download failed"))
+            let done = DispatchSemaphore(value: 0)
+            URLSession.shared.dataTask(with: request) { data, response, error in
+                if let data, (response as? HTTPURLResponse)?.statusCode == 206 { result = .success(data) }
+                else { result = .failure(error ?? UnionError("Apple's server did not return the libraries.")) }
+                done.signal()
+            }.resume()
+            done.wait()
+            return try result.get()
+        }
+        func u16(_ d: Data, _ o: Int) -> Int { Int(d[d.startIndex + o]) | Int(d[d.startIndex + o + 1]) << 8 }
+        func u32(_ d: Data, _ o: Int) -> Int { u16(d, o) | u16(d, o + 2) << 16 }
+
+        // Size from a 1-byte range request.
+        var head = URLRequest(url: apk); head.httpMethod = "HEAD"
+        var total = 0
+        let sem = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: head) { _, response, _ in
+            total = Int((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Length") ?? "") ?? 0
+            sem.signal()
+        }.resume()
+        sem.wait()
+        guard total > 65536 else { throw UnionError("Could not reach Apple's download server.") }
+
+        let tail = try fetch((total - 65536)...(total - 1))
+        guard let eocd = tail.range(of: Data([0x50, 0x4b, 0x05, 0x06]), options: .backwards)?.lowerBound else {
+            throw UnionError("Unexpected package format.")
+        }
+        let e = eocd - tail.startIndex
+        let cdSize = u32(tail, e + 12), cdOffset = u32(tail, e + 16)
+        let directory = try fetch(cdOffset...(cdOffset + cdSize - 1))
+        var p = 0
+        var entries: [String: (method: Int, compressed: Int, size: Int, offset: Int)] = [:]
+        while p + 46 <= directory.count, u32(directory, p) == 0x02014b50 {
+            let method = u16(directory, p + 10), compressed = u32(directory, p + 20), size = u32(directory, p + 24)
+            let nameLength = u16(directory, p + 28), extra = u16(directory, p + 30), comment = u16(directory, p + 32)
+            let offset = u32(directory, p + 42)
+            let nameData = directory.subdata(in: (directory.startIndex + p + 46)..<(directory.startIndex + p + 46 + nameLength))
+            let name = String(decoding: nameData, as: UTF8.self)
+            if name.hasPrefix("lib/arm64-v8a/"), let file = name.split(separator: "/").last, requiredLibraries.contains(String(file)) {
+                entries[String(file)] = (method, compressed, size, offset)
+            }
+            p += 46 + nameLength + extra + comment
+        }
+        try FileManager.default.createDirectory(at: libraries, withIntermediateDirectories: true)
+        for library in requiredLibraries {
+            guard let entry = entries[library] else { throw UnionError("\(library) was not found in Apple's package.") }
+            let local = try fetch(entry.offset...(entry.offset + 29))
+            let dataStart = entry.offset + 30 + u16(local, 26) + u16(local, 28)
+            let compressed = try fetch(dataStart...(dataStart + entry.compressed - 1))
+            let output: Data
+            if entry.method == 8 {
+                var buffer = Data(count: entry.size)
+                let written = buffer.withUnsafeMutableBytes { dst in
+                    compressed.withUnsafeBytes { src in
+                        compression_decode_buffer(dst.bindMemory(to: UInt8.self).baseAddress!, entry.size,
+                                                  src.bindMemory(to: UInt8.self).baseAddress!, compressed.count,
+                                                  nil, COMPRESSION_ZLIB)
+                    }
+                }
+                guard written == entry.size else { throw UnionError("Could not unpack \(library).") }
+                output = buffer
+            } else {
+                output = compressed
+            }
+            try output.write(to: libraries.appendingPathComponent(library), options: .atomic)
+        }
+    }
+
+    static func headers() -> [String: Any] {
+        guard let fn = UnionLibrary.symbol(UnionLibrary.anisette, "union_anisette_headers", as: HeadersFn.self) else {
+            return ["error": "On-device anisette is not included in this build."]
+        }
+        do { try downloadLibraries() } catch { return ["error": error.localizedDescription] }
+        return UnionLibrary.json(provisioning.path.withCString { prov in
+            libraries.path.withCString { lib in identifier.withCString { fn(prov, lib, $0) } }
+        })
+    }
+
+    static func reset() {
+        guard let fn = UnionLibrary.symbol(UnionLibrary.anisette, "union_anisette_reset", as: ResetFn.self) else { return }
+        provisioning.path.withCString { fn($0) }
+    }
+}
+
+// MARK: - Apple Account
+
+enum UnionAnisetteMode: String, CaseIterable, Identifiable {
+    case server
+    case onDevice
+    var id: String { rawValue }
+    var title: String { self == .server ? "Anisette Server" : "On-Device" }
+}
+
+/// A question the engine is waiting on (two-factor code, certificates to revoke).
+struct UnionQuestion: Identifiable {
+    struct PhoneNumber: Hashable { let id: Int; let number: String }
+    struct Certificate: Hashable { let serial: String; let name: String }
+    enum Kind {
+        case twoFactor(sms: Bool, numbers: [PhoneNumber], lastError: String?)
+        case revokeCertificates([Certificate])
+    }
+    let id = UUID()
+    let kind: Kind
+    let answer: ([String: Any]?) -> Void
+}
+
+@MainActor
+final class UnionAccount: ObservableObject {
+    static let shared = UnionAccount()
+    static let defaultAnisetteURL = "https://litnis.xyz/ani"
+
+    enum State: Equatable {
+        case signedOut
+        case signingIn
+        case signedIn(email: String, name: String, team: String)
+        case failed(String)
+    }
+
+    @Published private(set) var state: State = .signedOut
+    @Published var question: UnionQuestion?
+    @Published var anisetteMode: UnionAnisetteMode = UnionAnisetteMode(rawValue: UserDefaults.standard.string(forKey: "UnionAnisetteMode") ?? "") ?? .server {
+        didSet { UserDefaults.standard.set(anisetteMode.rawValue, forKey: "UnionAnisetteMode") }
+    }
+    @Published var anisetteURL: String = UserDefaults.standard.string(forKey: "UnionAnisetteURL") ?? UnionAccount.defaultAnisetteURL {
+        didSet { UserDefaults.standard.set(anisetteURL, forKey: "UnionAnisetteURL") }
+    }
+
+    private typealias QuestionCB = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+    private typealias SetQuestionFn = @convention(c) (QuestionCB, UnsafeMutableRawPointer?) -> Void
+    private typealias LoginFn = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+    private typealias Str1Fn = @convention(c) (UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
+    private typealias Str2Fn = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>) -> UnsafeMutablePointer<CChar>?
+    private typealias BoolFn = @convention(c) () -> Bool
+    private typealias VoidFn = @convention(c) () -> Void
+    private typealias FreeFn = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
+    private typealias SignProgress = @convention(c) (UnsafeMutableRawPointer?, Double) -> Void
+    private typealias SignFn = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>?, Bool, SignProgress?, UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>?
+
+    /// The engine's calls block, so they run one at a time on this queue.
+    nonisolated static let queue = DispatchQueue(label: "xyz.litnis.union.engine", qos: .userInitiated)
+
+    var isEngineAvailable: Bool { UnionLibrary.engine != nil }
+    var isSignedIn: Bool { if case .signedIn = state { return true }; return false }
+    var email: String? { if case .signedIn(let email, _, _) = state { return email }; return UnionKeychain.load()?.email }
+
+    private static var storageDirectory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Union/Engine", isDirectory: true)
+    }
+
+    nonisolated private static func engineFree(_ pointer: UnsafeMutablePointer<CChar>) {
+        UnionLibrary.symbol(UnionLibrary.engine, "ue_free", as: FreeFn.self)?(pointer)
+    }
+
+    nonisolated static func engineJSON(_ pointer: UnsafeMutablePointer<CChar>?) -> [String: Any] {
+        UnionLibrary.json(pointer, free: engineFree)
+    }
+
+    private init() {
+        guard let set = UnionLibrary.symbol(UnionLibrary.engine, "ue_set_question_callback", as: SetQuestionFn.self) else { return }
+        set({ _, request in
+            let text = String(cString: request)
+            let object = (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]) ?? [:]
+            let reply = UnionAccount.answer(object)
+            guard let reply, let data = try? JSONSerialization.data(withJSONObject: reply) else { return nil }
+            return strdup(String(decoding: data, as: UTF8.self))
+        }, nil)
+    }
+
+    /// Runs on the engine's thread: answers directly, or asks the user and waits.
+    nonisolated private static func answer(_ request: [String: Any]) -> [String: Any]? {
+        switch request["kind"] as? String {
+        case "anisette.headers":
+            return UnionOnDeviceAnisette.headers()
+        case "anisette.clientInfo":
+            // Must match what UnionAnisette sends with its headers.
+            return ["client_info": "<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>",
+                    "user_agent": "akd/1.0 CFNetwork/3860.100.1 Darwin/25.0.0"]
+        case "anisette.reset":
+            UnionOnDeviceAnisette.reset()
+            return ["ok": true]
+        case "twoFactor":
+            let numbers = (request["numbers"] as? [[String: Any]] ?? []).compactMap { item -> UnionQuestion.PhoneNumber? in
+                guard let id = item["id"] as? Int, let number = item["number"] as? String else { return nil }
+                return UnionQuestion.PhoneNumber(id: id, number: number)
+            }
+            return ask(.twoFactor(sms: request["sms"] as? Bool ?? false,
+                                  numbers: numbers,
+                                  lastError: request["lastError"] as? String))
+        case "revokeCertificates":
+            let certs = (request["certificates"] as? [[String: Any]] ?? []).map {
+                UnionQuestion.Certificate(serial: $0["serial"] as? String ?? "",
+                                          name: ($0["machine"] as? String) ?? ($0["name"] as? String) ?? "Certificate")
+            }
+            return ask(.revokeCertificates(certs))
+        default:
+            return nil
+        }
+    }
+
+    nonisolated private static func ask(_ kind: UnionQuestion.Kind) -> [String: Any]? {
+        final class Box: @unchecked Sendable { var value: [String: Any]? }
+        let box = Box()
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                UnionAccount.shared.question = UnionQuestion(kind: kind) { reply in
+                    box.value = reply
+                    MainActor.assumeIsolated { UnionAccount.shared.question = nil }
+                    done.signal()
+                }
+            }
+        }
+        done.wait()
+        return box.value
+    }
+
+    /// Signs in with the saved account, without asking, if needed.
+    func signInSilentlyIfNeeded() async throws {
+        if isSignedIn, let isIn = UnionLibrary.symbol(UnionLibrary.engine, "ue_is_signed_in", as: BoolFn.self), isIn() { return }
+        guard let saved = UnionKeychain.load() else {
+            throw UnionError("Sign in to your Apple Account in Settings → Account & Signing.")
+        }
+        try await signIn(email: saved.email, password: saved.password)
+    }
+
+    func signIn(email: String, password: String) async throws {
+        guard let login = UnionLibrary.symbol(UnionLibrary.engine, "ue_login", as: LoginFn.self) else {
+            throw UnionError("This build of Union is missing its signing engine.")
+        }
+        state = .signingIn
+        let storage = Self.storageDirectory.path
+        let anisette: String? = anisetteMode == .server ? (anisetteURL.isEmpty ? Self.defaultAnisetteURL : anisetteURL) : nil
+        // Fixed name, so Union finds and reuses its own certificate.
+        let machine = "Union"
+        try? FileManager.default.createDirectory(at: Self.storageDirectory, withIntermediateDirectories: true)
+        let result: [String: Any] = await withCheckedContinuation { continuation in
+            Self.queue.async {
+                let value = storage.withCString { s in
+                    email.withCString { e in
+                        password.withCString { p in
+                            machine.withCString { m in
+                                if let anisette {
+                                    return anisette.withCString { login(s, e, p, $0, m) }
+                                }
+                                return login(s, e, p, nil, m)
+                            }
+                        }
+                    }
+                }
+                continuation.resume(returning: Self.engineJSON(value))
+            }
+        }
+        guard result["ok"] as? Bool == true else {
+            let message = result["error"] as? String ?? "Sign-in failed."
+            state = .failed(message)
+            throw UnionError(message)
+        }
+        UnionKeychain.save(email: email, password: password)
+        state = .signedIn(email: email, name: result["name"] as? String ?? "", team: result["teamName"] as? String ?? (result["teamID"] as? String ?? ""))
+        await shareCertificateWithLiveContainer()
+    }
+
+    func signOut() {
+        UnionLibrary.symbol(UnionLibrary.engine, "ue_logout", as: VoidFn.self)?()
+        UnionKeychain.delete()
+        state = .signedOut
+    }
+
+    /// Union signs apps it runs without JIT with the same certificate it uses
+    /// for Home Screen apps.
+    func shareCertificateWithLiveContainer() async {
+        guard let export = UnionLibrary.symbol(UnionLibrary.engine, "ue_export_certificate", as: Str1Fn.self) else { return }
+        let password = "union"
+        let result: [String: Any] = await withCheckedContinuation { continuation in
+            Self.queue.async {
+                continuation.resume(returning: Self.engineJSON(password.withCString { export($0) }))
+            }
+        }
+        guard result["ok"] as? Bool == true, let base64 = result["p12"] as? String, let data = Data(base64Encoded: base64) else { return }
+        LCUtils.appGroupUserDefault.set(data, forKey: "LCCertificateData")
+        LCUtils.appGroupUserDefault.set(password, forKey: "LCCertificatePassword")
+        LCUtils.appGroupUserDefault.set(NSDate.now, forKey: "LCCertificateUpdateDate")
+    }
+
+    nonisolated func registerDevice(udid: String, name: String) throws {
+        guard let fn = UnionLibrary.symbol(UnionLibrary.engine, "ue_register_device", as: Str2Fn.self) else {
+            throw UnionError("This build of Union is missing its signing engine.")
+        }
+        let result = Self.engineJSON(udid.withCString { u in name.withCString { fn(u, $0) } })
+        guard result["ok"] as? Bool == true else { throw UnionError(result["error"] as? String ?? "Could not register this iPhone.") }
+    }
+
+    private final class ProgressBox {
+        let handler: (Double) -> Void
+        init(_ handler: @escaping (Double) -> Void) { self.handler = handler }
+    }
+
+    /// Signs an .ipa or .app for this iPhone; returns the signed .app.
+    nonisolated func sign(app: URL, udid: String, progress: @escaping (Double) -> Void) throws -> URL {
+        guard let fn = UnionLibrary.symbol(UnionLibrary.engine, "ue_sign", as: SignFn.self) else {
+            throw UnionError("This build of Union is missing its signing engine.")
+        }
+        let box = Unmanaged.passRetained(ProgressBox(progress))
+        defer { box.release() }
+        let result = Self.engineJSON(app.path.withCString { path in
+            udid.withCString { u in
+                fn(path, u, true, { ctx, value in
+                    guard let ctx else { return }
+                    Unmanaged<ProgressBox>.fromOpaque(ctx).takeUnretainedValue().handler(value)
+                }, box.toOpaque())
+            }
+        })
+        guard result["ok"] as? Bool == true, let path = result["path"] as? String else {
+            throw UnionError(result["error"] as? String ?? "Signing failed.")
+        }
+        return URL(fileURLWithPath: path)
+    }
+}

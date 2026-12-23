@@ -20,7 +20,7 @@ enum LCBrowseAppState: Equatable {
     case notInstalled
     case installed
     case updateAvailable
-    /// Installed on the Home Screen by Union's built-in SideStore.
+    /// Installed on the Home Screen by Union.
     case onHomeScreen
 }
 
@@ -38,16 +38,18 @@ enum LCBrowseActions {
         return nil
     }
 
-    static func homeScreenApp(bundleId: String) -> SideStoreInstalledApp? {
-        SideStoreAppsModel.shared.apps.first { $0.bundleIdentifier == bundleId }
+    @MainActor
+    static func homeScreenApp(bundleId: String) -> UnionHomeScreenApp? {
+        UnionHomeScreen.shared.app(forOriginal: bundleId)
     }
 
-    /// Home Screen installs go through the built-in SideStore, which is not
-    /// available in a second copy of Union.
+    /// Home Screen installs need Union's signing engine, which a second copy
+    /// of Union doesn't run.
     static func canInstallToHomeScreen(in model: SharedModel) -> Bool {
         model.multiLCStatus != 2
     }
 
+    @MainActor
     static func state(for app: AltStoreSourceApp, in model: SharedModel) -> LCBrowseAppState {
         guard let installed = installedApp(bundleId: app.bundleIdentifier, in: model) else {
             return homeScreenApp(bundleId: app.bundleIdentifier) != nil ? .onHomeScreen : .notInstalled
@@ -69,20 +71,18 @@ enum LCBrowseActions {
         }
     }
 
-    /// Hands the IPA to the built-in SideStore, which signs it with the
-    /// Apple Account and installs it on the Home Screen.
-    static func installToHomeScreen(_ url: URL) {
-        var components = URLComponents()
-        components.scheme = "sidestore"
-        components.host = "install"
-        components.queryItems = [URLQueryItem(name: "url", value: url.absoluteString)]
-        guard let link = components.url?.absoluteString else { return }
-        LCUtils.openSideStore(urlStr: link)
+    /// Union signs the app with your Apple Account and installs it on the
+    /// Home Screen itself; progress shows under Home Screen Apps.
+    @MainActor
+    static func installToHomeScreen(_ url: URL, name: String) {
+        withAnimation { DataManager.shared.model.selectedTab = .apps }
+        UnionHomeScreen.shared.install(from: url, name: name)
     }
 
+    @MainActor
     static func openHomeScreenApp(bundleId: String) {
-        guard let url = homeScreenApp(bundleId: bundleId)?.openURL else { return }
-        UIApplication.shared.open(url)
+        guard let app = homeScreenApp(bundleId: bundleId) else { return }
+        UnionWorkspace.open(bundleID: app.bundleID)
     }
 
     static func open(bundleId: String, in model: SharedModel) {
@@ -123,7 +123,7 @@ struct LCBrowseGetButton: View {
     let tint: Color
     var large = false
     @EnvironmentObject private var sharedModel: SharedModel
-    @ObservedObject private var homeScreenApps = SideStoreAppsModel.shared
+    @ObservedObject private var homeScreenApps = UnionHomeScreen.shared
     @State private var missingDownload = false
     @State private var choosingDestination = false
 
@@ -178,7 +178,7 @@ struct LCBrowseGetButton: View {
                 if let url = entry.app.latestVersion?.downloadURL { LCBrowseActions.install(url) }
             }
             Button("Add to Home Screen") {
-                if let url = entry.app.latestVersion?.downloadURL { LCBrowseActions.installToHomeScreen(url) }
+                if let url = entry.app.latestVersion?.downloadURL { LCBrowseActions.installToHomeScreen(url, name: entry.app.name) }
             }
             Button("lc.common.cancel".loc, role: .cancel) {}
         } message: {

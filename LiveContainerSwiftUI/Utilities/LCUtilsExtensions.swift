@@ -523,14 +523,6 @@ extension LCUtils {
             }
         }
     }
-    
-    static func openSideStore(delegate: LCAppModelDelegate? = nil, urlStr: String? = nil) {
-        let sideStoreApp = LCAppModel(appInfo: BuiltInSideStoreAppInfo.shared, delegate: delegate)
-        
-        Task {
-            try await sideStoreApp.runApp(bundleIdOverride: "builtinSideStore", urlStr: urlStr)
-        }
-    }
 }
 
 // MARK: - Built-in StikJIT
@@ -578,18 +570,8 @@ enum LCBuiltInJIT {
     }
     static var pairingFileURL: URL { stikJITDirectory.appendingPathComponent("pairingFile.plist") }
     static var hasPairingFile: Bool {
-        syncPairingWithSideStore()
-        return FileManager.default.isReadableFile(atPath: pairingFileURL.path)
+        FileManager.default.isReadableFile(atPath: pairingFileURL.path)
     }
-
-    // MARK: Union: one pairing file for SideStore and StikJIT
-
-    /// Built-in SideStore keeps its pairing files in its own Documents folder.
-    static var sideStoreDocuments: URL {
-        LCPath.docPath.appendingPathComponent("SideStore/Documents", isDirectory: true)
-    }
-    static var sideStoreRemotePairingURL: URL { sideStoreDocuments.appendingPathComponent("PairingFile_RemoteRP.plist") }
-    static var sideStoreLockdownPairingURL: URL { sideStoreDocuments.appendingPathComponent("PairingFile_Lockdown.plist") }
 
     /// "remote" for RPPairing files, "lockdown" for classic ones, nil if unreadable.
     static func pairingKind(at url: URL) -> String? {
@@ -600,36 +582,6 @@ enum LCBuiltInJIT {
         return nil
     }
 
-    private static func modified(_ url: URL) -> Date? {
-        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
-    }
-
-    /// Keeps StikJIT and SideStore on the same pairing file: the newest one
-    /// wins, preferring SideStore's remote (RPPairing) file, and a file that
-    /// only StikJIT has is given to SideStore as well.
-    static func syncPairingWithSideStore() {
-        let fm = FileManager.default
-        let candidates = [sideStoreRemotePairingURL, sideStoreLockdownPairingURL].filter { fm.isReadableFile(atPath: $0.path) }
-        let stik = pairingFileURL
-        let stikDate = modified(stik)
-
-        if let best = candidates.max(by: { (modified($0) ?? .distantPast) < (modified($1) ?? .distantPast) }),
-           pairingKind(at: best) != nil,
-           stikDate == nil || (modified(best) ?? .distantPast) > stikDate! {
-            try? fm.createDirectory(at: stikJITDirectory, withIntermediateDirectories: true)
-            if let data = try? Data(contentsOf: best) {
-                try? data.write(to: stik, options: .atomic)
-            }
-            return
-        }
-
-        // StikJIT has a file SideStore doesn't: share it the other way.
-        guard stikDate != nil, let kind = pairingKind(at: stik) else { return }
-        let target = kind == "remote" ? sideStoreRemotePairingURL : sideStoreLockdownPairingURL
-        guard !fm.fileExists(atPath: target.path), fm.fileExists(atPath: sideStoreDocuments.path),
-              let data = try? Data(contentsOf: stik) else { return }
-        try? data.write(to: target, options: .atomic)
-    }
     private static var ddiDirectory: URL {
         FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0].appendingPathComponent("StikJIT")
     }
@@ -823,11 +775,11 @@ enum LCBuiltInJIT {
             throw "Can't reach this device through LocalDevVPN. Make sure LocalDevVPN is connected, then try again."
         }
         guard cellularShortcutEnabled else {
-            throw "JIT on cellular needs mobile data turned off briefly. Turn on \"Cellular: use SideStore's data shortcuts\" in Settings → JIT, or connect to Wi-Fi."
+            throw "JIT on cellular needs mobile data turned off briefly. Turn on \"Cellular: use mobile data shortcuts\" in Settings → JIT, or connect to Wi-Fi."
         }
         log("No Wi-Fi: running \"\(cellularOffShortcutName)\"...")
         guard await runShortcut(named: cellularOffShortcutName) else {
-            throw "Couldn't run the \"\(cellularOffShortcutName)\" shortcut. It's the same one SideStore's Cellular Refresh uses; check it exists in the Shortcuts app."
+            throw "Couldn't run the \"\(cellularOffShortcutName)\" shortcut. Check it exists in the Shortcuts app."
         }
         // Poll quickly so we attach as soon as the route is up.
         for _ in 0..<40 {

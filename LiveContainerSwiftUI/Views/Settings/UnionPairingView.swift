@@ -5,7 +5,7 @@
 //  Union: make the Remote Pairing file on this iPhone (StikDebug's method).
 //  Union advertises itself on the local network; the user taps
 //  "Pair with Union" in Settings → Privacy & Security → Developer Mode.
-//  The file is then shared with SideStore and StikJIT.
+//  Union uses the file to install Home Screen apps and to enable JIT.
 //
 
 import Foundation
@@ -47,7 +47,7 @@ final class UnionPairingService: ObservableObject {
     private let localNetwork = UnionLocalNetworkProbe()
 
     static var hasRemotePairingFile: Bool {
-        FileManager.default.isReadableFile(atPath: LCBuiltInJIT.sideStoreRemotePairingURL.path)
+        LCBuiltInJIT.pairingKind(at: LCBuiltInJIT.pairingFileURL) == "remote"
             || LCBuiltInJIT.pairingKind(at: LCBuiltInJIT.pairingFileURL) == "remote"
     }
 
@@ -182,12 +182,10 @@ final class UnionPairingService: ObservableObject {
         }
     }
 
-    /// One file for everyone: SideStore's remote pairing slot and StikJIT.
+    /// One file for installing, refreshing and JIT.
     static func install(pairingFile file: URL) throws {
         let data = try Data(contentsOf: file)
         let fm = FileManager.default
-        try fm.createDirectory(at: LCBuiltInJIT.sideStoreDocuments, withIntermediateDirectories: true)
-        try data.write(to: LCBuiltInJIT.sideStoreRemotePairingURL, options: .atomic)
         try fm.createDirectory(at: LCBuiltInJIT.stikJITDirectory, withIntermediateDirectories: true)
         try data.write(to: LCBuiltInJIT.pairingFileURL, options: .atomic)
     }
@@ -310,7 +308,7 @@ struct UnionPairingView: View {
                                 .foregroundColor(.green)
                             Text("Paired")
                                 .font(.title2.bold())
-                            Text("SideStore and StikJIT now share this pairing file. You won't need to do this again unless you reset your iPhone's trusted computers.")
+                            Text("Union can now install and refresh Home Screen apps and enable JIT. You won't need to do this again unless you reset your iPhone's trusted computers.")
                                 .multilineTextAlignment(.center)
                                 .foregroundColor(.secondary)
                         }
@@ -345,7 +343,7 @@ struct UnionPairingView: View {
                                                 startPoint: .topLeading, endPoint: .bottomTrailing))
             Text("One-time pairing")
                 .font(.title2.bold())
-            Text("Union makes a pairing file on this iPhone so SideStore can install and refresh apps and StikJIT can turn on JIT. No computer needed.")
+            Text("Union makes a pairing file on this iPhone so it can install and refresh Home Screen apps and turn on JIT. No computer needed.")
                 .font(.subheadline)
                 .multilineTextAlignment(.center)
                 .foregroundColor(.secondary)
