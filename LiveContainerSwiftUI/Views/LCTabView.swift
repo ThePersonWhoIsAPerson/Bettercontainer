@@ -57,6 +57,9 @@ struct LCTabView: View {
         .sheet(item: $account.question) { question in
             UnionQuestionView(question: question)
         }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active { Task { await UnionUpdater.shared.check() } }
+        }
         .onChange(of: account.isSignedIn) { signedIn in
             if signedIn { offerPairingAfterSignInIfNeeded() }
         }

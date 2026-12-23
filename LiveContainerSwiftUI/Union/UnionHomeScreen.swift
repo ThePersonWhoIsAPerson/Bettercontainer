@@ -65,6 +65,21 @@ enum UnionWorkspace {
         object.responds(to: NSSelectorFromString(key)) ? object.value(forKey: key) : nil
     }
 
+    private static var iconCache: [String: UIImage] = [:]
+
+    /// The Home Screen icon of an installed app (private UIKit call; nil if iOS refuses).
+    static func icon(bundleID: String) -> UIImage? {
+        if let cached = iconCache[bundleID] { return cached }
+        let selector = NSSelectorFromString("_applicationIconImageForBundleIdentifier:format:scale:")
+        guard let cls = UIImage.self as AnyObject as? NSObject, cls.responds(to: selector),
+              let imp = cls.method(for: selector) else { return nil }
+        typealias Fn = @convention(c) (AnyClass, Selector, NSString, Int32, CGFloat) -> UIImage?
+        let fn = unsafeBitCast(imp, to: Fn.self)
+        let image = fn(UIImage.self, selector, bundleID as NSString, 2, UIScreen.main.scale)
+        if let image { iconCache[bundleID] = image }
+        return image
+    }
+
     /// Installed user apps; `debuggable` means signed for development (JIT works).
     static func userApps() -> [UnionInstalledApp] {
         guard let workspace,
@@ -372,6 +387,23 @@ struct UnionHomeScreenSection: View {
     @ObservedObject var store = UnionHomeScreen.shared
     let query: String
     @Environment(\.scenePhase) private var scenePhase
+    @State private var otherApps: [UnionInstalledApp] = []
+
+    /// Every other app on this iPhone (not signed by Union, and not Union itself).
+    private var filteredOthers: [UnionInstalledApp] {
+        let own = Set(store.apps.map(\.bundleID))
+        let me = Bundle.main.bundleIdentifier ?? ""
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        return otherApps.filter { app in
+            !own.contains(app.bundleID) && app.bundleID != me
+                && (trimmed.isEmpty || app.name.localizedCaseInsensitiveContains(trimmed)
+                    || app.bundleID.localizedCaseInsensitiveContains(trimmed))
+        }
+    }
+
+    private func reloadOthers() {
+        otherApps = UnionWorkspace.userApps()
+    }
 
     private var filtered: [UnionHomeScreenApp] {
         let trimmed = query.trimmingCharacters(in: .whitespaces)
@@ -403,35 +435,40 @@ struct UnionHomeScreenSection: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .onTapGesture { store.lastError = nil }
             }
-            if store.apps.isEmpty && store.tasks.isEmpty {
+            if store.apps.isEmpty && store.tasks.isEmpty && otherApps.isEmpty {
                 emptyCard
             }
             ForEach(filtered) { app in
                 UnionHomeScreenAppRow(app: app, icon: store.icon(for: app))
+            }
+            ForEach(filteredOthers) { app in
+                UnionOtherAppRow(app: app)
             }
         }
         .padding(.horizontal)
         .padding(.bottom)
         .onAppear {
             store.load()
+            reloadOthers()
             store.refreshIfNeeded()
         }
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 store.load()
+                reloadOthers()
                 store.refreshIfNeeded()
             }
         }
+        .onChange(of: store.apps) { _ in reloadOthers() }
     }
 
     /// One plain header: title, how many apps, and Refresh All.
     private var separator: some View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Home Screen Apps")
+                Text("On This iPhone")
                     .font(.system(.title3).bold())
-                Text(store.apps.isEmpty ? "Signed and refreshed by Union"
-                     : (store.apps.count == 1 ? "1 app · refreshed by Union" : "\(store.apps.count) apps · refreshed by Union"))
+                Text(subtitle)
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
@@ -450,13 +487,19 @@ struct UnionHomeScreenSection: View {
         .padding(.top, 12)
     }
 
+    private var subtitle: String {
+        let total = store.apps.count + filteredOthers.count
+        let all = total == 1 ? "1 app" : "\(total) apps"
+        return store.apps.isEmpty ? all : "\(all) · \(store.apps.count) kept signed by Union"
+    }
+
     private var emptyCard: some View {
         HStack(spacing: 12) {
             Image(systemName: "apps.iphone")
                 .font(.system(size: 26))
                 .foregroundColor(.secondary)
                 .frame(width: 44)
-            Text("Apps you add to the Home Screen from Browse show up here. Union keeps them signed.")
+            Text("Apps on this iPhone show up here. Apps you get from Browse are kept signed by Union.")
                 .font(.footnote)
                 .foregroundColor(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -523,6 +566,54 @@ private struct UnionHomeScreenAppRow: View {
             } label: { Label("Refresh", systemImage: "arrow.clockwise") }
             Button { UIPasteboard.general.string = app.bundleID } label: { Label("Copy Bundle ID", systemImage: "doc.on.doc") }
             Button(role: .destructive) { UnionHomeScreen.shared.remove(app) } label: { Label("Stop Refreshing", systemImage: "xmark.circle") }
+        }
+    }
+}
+
+/// An app Union didn't sign: open it, or start it with JIT if it's a development app.
+private struct UnionOtherAppRow: View {
+    let app: UnionInstalledApp
+    @ObservedObject private var jit = UnionJIT.shared
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Group {
+                if let icon = UnionWorkspace.icon(bundleID: app.bundleID) { Image(uiImage: icon).resizable() }
+                else { Image("DefaultIcon").resizable() }
+            }
+            .scaledToFill()
+            .frame(width: 60, height: 60)
+            .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(app.name).font(.system(size: 16, weight: .bold)).lineLimit(1)
+                Text(app.bundleID).font(.system(size: 12)).foregroundColor(.secondary).lineLimit(1)
+                Text(app.debuggable ? "Development app · JIT available" : "Installed")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(app.debuggable ? .green : .secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Button {
+                UnionWorkspace.open(bundleID: app.bundleID)
+            } label: {
+                Text("Open")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(.accentColor)
+                    .padding(.horizontal, 18)
+                    .frame(minWidth: 76, minHeight: 32)
+                    .background(Capsule().fill(Color(.tertiarySystemFill)))
+            }
+            .buttonStyle(BasicButtonStyle())
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color("AppBannerBG")))
+        .contextMenu {
+            Button { UnionWorkspace.open(bundleID: app.bundleID) } label: { Label("Open", systemImage: "arrow.up.forward.app") }
+            if app.debuggable {
+                Button { jit.enable(bundleID: app.bundleID, name: app.name) } label: { Label("Open with JIT", systemImage: "bolt.fill") }
+            }
+            Button { UIPasteboard.general.string = app.bundleID } label: { Label("Copy Bundle ID", systemImage: "doc.on.doc") }
         }
     }
 }

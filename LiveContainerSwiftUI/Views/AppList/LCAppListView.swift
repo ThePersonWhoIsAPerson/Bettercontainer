@@ -131,6 +131,10 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 })
                 .hidden()
                 
+                if sharedModel.multiLCStatus != 2 {
+                    UnionUpdateBanner()
+                }
+
                 LazyVStack {
                     ForEach(filteredApps, id: \.self) { app in
                         LCAppBanner(appModel: app, delegate: self)
@@ -216,6 +220,8 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             }
             
             .navigationTitle("lc.appList.myApps".loc)
+            .task { await UnionUpdater.shared.check() }
+            .refreshable { await UnionUpdater.shared.check(force: true) }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if sharedModel.multiLCStatus != 2 {

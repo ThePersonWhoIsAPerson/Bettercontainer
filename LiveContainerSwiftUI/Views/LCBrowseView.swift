@@ -2,8 +2,8 @@
 //  LCBrowseView.swift
 //  LiveContainerSwiftUI
 //
-//  A SideStore-style Browse tab: every app from every added source in one
-//  feed, with a detail page per app.
+//  The Browse tab: an App Store-style front page (LCBrowseHome), a list for
+//  search, categories and single sources, and a detail page per app.
 //
 
 import Foundation
@@ -246,7 +246,7 @@ struct LCBrowseCategory: Identifiable, Hashable {
     let title: String
     let icon: String
 
-    static let all = LCBrowseCategory(id: "all", title: "All", icon: "square.grid.2x2.fill")
+    static let all = LCBrowseCategory(id: "all", title: "Discover", icon: "sparkles")
     static let games = LCBrowseCategory(id: "games", title: "Games", icon: "gamecontroller.fill")
     static let apps = LCBrowseCategory(id: "apps", title: "Apps", icon: "square.stack.3d.up.fill")
 
@@ -326,6 +326,11 @@ struct LCBrowseView: View {
         }
     }
 
+    /// The App Store-style front page shows when nothing narrows the list.
+    private var showsHome: Bool {
+        trimmedQuery.isEmpty && category == .all && sourceFilter.isEmpty
+    }
+
     private var isLoading: Bool {
         viewModel.isRefreshingAll || viewModel.sources.contains { $0.isLoading && $0.source == nil }
     }
@@ -337,6 +342,26 @@ struct LCBrowseView: View {
                     emptyState
                 } else if sourceEntries.isEmpty && isLoading {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if showsHome {
+                    LCBrowseHome(
+                        entries: sourceEntries,
+                        categories: categories,
+                        sources: viewModel.sources.compactMap { item in
+                            item.source.map { LCBrowseHomeSource(url: item.url, source: $0) }
+                        },
+                        onSelect: { entry in
+                            searchFocused = false
+                            selectedEntry = entry
+                        },
+                        onCategory: { item in
+                            withAnimation(.easeInOut(duration: 0.2)) { category = item }
+                        },
+                        onSource: { url in
+                            withAnimation { sourceFilter = url.absoluteString }
+                        }
+                    )
+                    .lcDismissKeyboardOnScroll()
+                    .refreshable { await viewModel.refreshAllSources() }
                 } else {
                     feed
                 }
