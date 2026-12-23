@@ -27,7 +27,8 @@ use isideload::{
     },
     dev::{
         certificates::DevelopmentCertificate, developer_session::DeveloperSession,
-        devices::DevicesApi, teams::DeveloperTeam,
+        app_ids::AppIdsApi, certificates::CertificatesApi, devices::DevicesApi,
+        device_type::DeveloperDeviceType, teams::DeveloperTeam,
     },
     sideload::{
         SideloaderBuilder, TeamSelection, sideloader::Sideloader,
@@ -86,6 +87,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     RUNTIME.get_or_init(|| {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let _ = isideload::init();
+        let _ = tracing::subscriber::set_global_default(LogSubscriber);
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -113,6 +115,82 @@ fn string(ptr: *const c_char) -> Option<String> {
 
 fn question() -> Option<Question> {
     *QUESTIONS.lock().unwrap()
+}
+
+// MARK: - Debug log
+
+/// The last lines the engine (and isideload, through tracing) wrote. Shown in
+/// Union's Settings → Debugging.
+static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn log_line(line: impl Into<String>) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    let mut log = LOG.lock().unwrap();
+    log.push(format!("{secs} {}", line.into()));
+    let extra = log.len().saturating_sub(2000);
+    if extra > 0 {
+        log.drain(..extra);
+    }
+}
+
+/// Logs the full error (every cause), then returns the short form for the UI.
+fn failure(what: &str, report: &Report) -> *mut c_char {
+    log_line(format!("ERROR {what}: {report}"));
+    fail(describe(report))
+}
+
+struct LogSubscriber;
+
+struct FieldText(String);
+
+impl tracing::field::Visit for FieldText {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if !self.0.is_empty() {
+            self.0.push(' ');
+        }
+        if field.name() == "message" {
+            self.0.push_str(&format!("{value:?}"));
+        } else {
+            self.0.push_str(&format!("{}={value:?}", field.name()));
+        }
+    }
+}
+
+impl tracing::Subscriber for LogSubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::DEBUG
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut text = FieldText(String::new());
+        event.record(&mut text);
+        log_line(format!("{} {}: {}", event.metadata().level(), event.metadata().target(), text.0));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn unix(date: Option<plist::Date>) -> Value {
+    date.and_then(|d| std::time::SystemTime::from(d).duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| json!(d.as_secs()))
+        .unwrap_or(Value::Null)
+}
+
+/// Apple only accepts anisette from these servers (and from AnisetteKit) with
+/// an older Mac identity; newer client strings give -29004 / -20970 / -22410.
+/// Tested against gsa.apple.com on 2026-12-24.
+fn legacy_client_info() -> AnisetteClientInfo {
+    AnisetteClientInfo {
+        client_info: "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>".to_string(),
+        user_agent: "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0".to_string(),
+    }
 }
 
 /// Shortest readable form of an error report (first line of each cause).
@@ -166,17 +244,18 @@ impl AnisetteProvider for OnDeviceAnisette {
         .await
         .map_err(|e| report!("{e}"))?
         .ok_or_else(|| report!("On-device anisette did not answer"))?;
+        let legacy = legacy_client_info();
         Ok(AnisetteClientInfo {
             client_info: reply
                 .get("client_info")
                 .and_then(Value::as_str)
-                .unwrap_or("<MacBookPro16,2> <Mac OS X;15.6;24G84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>")
-                .to_string(),
+                .map(str::to_string)
+                .unwrap_or(legacy.client_info),
             user_agent: reply
                 .get("user_agent")
                 .and_then(Value::as_str)
-                .unwrap_or("akd/1.0 CFNetwork/1568.300.101 Darwin/24.6.0")
-                .to_string(),
+                .map(str::to_string)
+                .unwrap_or(legacy.user_agent),
         })
     }
 
@@ -294,14 +373,20 @@ pub extern "C" fn ue_login(
     let anisette_url = string(anisette_url);
     let machine_name = string(machine_name).unwrap_or_else(|| "Union".to_string());
     let storage_dir = PathBuf::from(storage_dir);
+    log_line(format!(
+        "sign-in started, anisette: {}",
+        anisette_url.as_deref().unwrap_or("on-device")
+    ));
 
     let result: Result<Value, Report> = runtime().block_on(async move {
         let builder = AppleAccount::builder(&email);
         let builder = match &anisette_url {
             Some(url) => builder.anisette_provider(
                 RemoteV3AnisetteProvider::default_provider()?
-                    .set_url(url)
-                    .set_storage(Box::new(FsStorage::new(storage_dir.join("anisette")))),
+                    .set_url(url.trim_end_matches('/'))
+                    .set_client_info_override(Some(legacy_client_info()))
+                    // New folder: state provisioned with 1.0.3's client info is not reused.
+                    .set_storage(Box::new(FsStorage::new(storage_dir.join("anisette-v2")))),
             ),
             None => builder.anisette_provider(OnDeviceAnisette),
         };
@@ -342,7 +427,7 @@ pub extern "C" fn ue_login(
     });
     match result {
         Ok(value) => out(value),
-        Err(report) => fail(describe(&report)),
+        Err(report) => failure("sign-in", &report),
     }
 }
 
@@ -378,7 +463,7 @@ pub extern "C" fn ue_register_device(udid: *const c_char, name: *const c_char) -
     });
     match result {
         Ok(()) => out(json!({ "ok": true })),
-        Err(report) => fail(describe(&report)),
+        Err(report) => failure("register device", &report),
     }
 }
 
@@ -431,7 +516,7 @@ pub extern "C" fn ue_sign(
     });
     match result {
         Ok(value) => out(value),
-        Err(report) => fail(describe(&report)),
+        Err(report) => failure("signing", &report),
     }
 }
 
@@ -455,8 +540,170 @@ pub extern "C" fn ue_export_certificate(password: *const c_char) -> *mut c_char 
     });
     match result {
         Ok(value) => out(value),
-        Err(report) => fail(describe(&report)),
+        Err(report) => failure("export certificate", &report),
     }
+}
+
+// MARK: - Account tools (Settings → Certificates, App IDs, Devices)
+
+/// Runs `body` with the signed-in session and returns its JSON (or the error).
+fn with_session<F>(what: &'static str, body: F) -> *mut c_char
+where
+    F: for<'a> FnOnce(&'a mut Session) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, Report>> + Send + 'a>>,
+{
+    let Some(session) = SESSION.lock().unwrap().clone() else {
+        return fail("Sign in to your Apple Account first");
+    };
+    let result: Result<Value, Report> = runtime().block_on(async move {
+        let mut session = session.lock().await;
+        body(&mut session).await
+    });
+    match result {
+        Ok(value) => out(value),
+        Err(report) => failure(what, &report),
+    }
+}
+
+/// {"ok":true,"teamID","teamName","certificates":[{"name","serial","machine","machineID","status","expires","platform"}]}
+#[unsafe(no_mangle)]
+pub extern "C" fn ue_list_certificates() -> *mut c_char {
+    with_session("list certificates", |session| {
+        Box::pin(async move {
+            let team = session.team.clone();
+            let certs = session
+                .sideloader
+                .get_dev_session()
+                .list_all_development_certs(&team, DeveloperDeviceType::Ios)
+                .await?;
+            let list: Vec<Value> = certs
+                .into_iter()
+                .map(|c| {
+                    json!({
+                        "name": c.name,
+                        "serial": c.serial_number,
+                        "machine": c.machine_name,
+                        "machineID": c.machine_id,
+                        "status": c.status,
+                        "platform": c.certificate_platform,
+                        "expires": unix(c.expiration_date),
+                    })
+                })
+                .collect();
+            Ok(json!({ "ok": true, "teamID": team.team_id, "teamName": team.name, "certificates": list }))
+        })
+    })
+}
+
+/// Revokes a development certificate by serial number. {"ok":true}
+#[unsafe(no_mangle)]
+pub extern "C" fn ue_revoke_certificate(serial: *const c_char) -> *mut c_char {
+    let Some(serial) = string(serial) else {
+        return fail("Missing certificate");
+    };
+    log_line(format!("revoking certificate {serial}"));
+    with_session("revoke certificate", move |session| {
+        Box::pin(async move {
+            let team = session.team.clone();
+            session
+                .sideloader
+                .get_dev_session()
+                .revoke_development_cert(&team, &serial, DeveloperDeviceType::Ios)
+                .await?;
+            Ok(json!({ "ok": true }))
+        })
+    })
+}
+
+/// {"ok":true,"max","available","appIDs":[{"id","identifier","name","expires"}]}
+#[unsafe(no_mangle)]
+pub extern "C" fn ue_list_app_ids() -> *mut c_char {
+    with_session("list App IDs", |session| {
+        Box::pin(async move {
+            let team = session.team.clone();
+            let response = session
+                .sideloader
+                .get_dev_session()
+                .list_app_ids(&team, DeveloperDeviceType::Ios)
+                .await?;
+            let list: Vec<Value> = response
+                .app_ids
+                .into_iter()
+                .map(|a| {
+                    json!({
+                        "id": a.app_id_id,
+                        "identifier": a.identifier,
+                        "name": a.name,
+                        "expires": unix(a.expiration_date),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "ok": true,
+                "max": response.max_quantity,
+                "available": response.available_quantity,
+                "appIDs": list,
+            }))
+        })
+    })
+}
+
+/// Deletes an App ID by its Apple id (the "id" from ue_list_app_ids). {"ok":true}
+#[unsafe(no_mangle)]
+pub extern "C" fn ue_delete_app_id(app_id_id: *const c_char) -> *mut c_char {
+    let Some(app_id_id) = string(app_id_id) else {
+        return fail("Missing App ID");
+    };
+    log_line(format!("deleting App ID {app_id_id}"));
+    with_session("delete App ID", move |session| {
+        Box::pin(async move {
+            let team = session.team.clone();
+            session
+                .sideloader
+                .get_dev_session()
+                .delete_app_id(&team, &app_id_id, DeveloperDeviceType::Ios)
+                .await?;
+            Ok(json!({ "ok": true }))
+        })
+    })
+}
+
+/// {"ok":true,"devices":[{"name","udid","id","status"}]}
+#[unsafe(no_mangle)]
+pub extern "C" fn ue_list_devices() -> *mut c_char {
+    with_session("list devices", |session| {
+        Box::pin(async move {
+            let team = session.team.clone();
+            let devices = session
+                .sideloader
+                .get_dev_session()
+                .list_devices(&team, DeveloperDeviceType::Ios)
+                .await?;
+            let list: Vec<Value> = devices
+                .into_iter()
+                .map(|d| {
+                    json!({
+                        "name": d.name,
+                        "udid": d.device_number,
+                        "id": d.device_id,
+                        "status": d.status,
+                    })
+                })
+                .collect();
+            Ok(json!({ "ok": true, "devices": list }))
+        })
+    })
+}
+
+/// The engine's debug log as plain text (one line per entry, unix time first).
+#[unsafe(no_mangle)]
+pub extern "C" fn ue_log() -> *mut c_char {
+    let text = LOG.lock().unwrap().join("\n");
+    CString::new(text.replace('\0', "")).unwrap_or_default().into_raw()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ue_clear_log() {
+    LOG.lock().unwrap().clear();
 }
 
 #[unsafe(no_mangle)]

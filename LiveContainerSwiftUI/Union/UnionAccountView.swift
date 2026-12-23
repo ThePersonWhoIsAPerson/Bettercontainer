@@ -67,10 +67,20 @@ struct UnionAccountSection: View {
                 }
                 .pickerStyle(.segmented)
                 if account.anisetteMode == .server {
-                    TextField("Server", text: $account.anisetteURL)
+                    Picker("Server", selection: $account.anisetteURL) {
+                        ForEach(UnionAccount.builtInAnisetteServers, id: \.self) { server in
+                            Text(URL(string: server)?.host ?? server).tag(server)
+                        }
+                        if !UnionAccount.builtInAnisetteServers.contains(account.anisetteURL) {
+                            Text("Custom").tag(account.anisetteURL)
+                        }
+                    }
+                    TextField("Server address", text: $account.anisetteURL)
                         .autocapitalization(.none)
                         .disableAutocorrection(true)
                         .keyboardType(.URL)
+                        .font(.footnote)
+                        .foregroundColor(.secondary)
                 } else if !UnionOnDeviceAnisette.isAvailable {
                     Text("On-device anisette isn't included in this build.").font(.footnote).foregroundColor(.orange)
                 }
@@ -78,8 +88,8 @@ struct UnionAccountSection: View {
                 Text("Anisette")
             } footer: {
                 Text(account.anisetteMode == .server
-                     ? "Apple needs anisette data to sign in. The default server is litnis.xyz (yours)."
-                     : "On-device anisette makes it on this iPhone with Apple's own libraries (downloaded once from Apple, about 2 MB). If Apple rejects it, switch back to Anisette Server.")
+                     ? "Apple needs anisette data to sign in. If Apple rejects one built-in server, Union tries the next by itself. litnis.xyz (yours) is currently rejected by Apple, so it is tried last."
+                     : "On-device anisette makes it on this iPhone with Apple's own libraries (downloaded once from Apple, about 2 MB). It needs this iPhone online once to set up with Apple. If Apple rejects it, switch back to Anisette Server.")
             }
 
             Section {

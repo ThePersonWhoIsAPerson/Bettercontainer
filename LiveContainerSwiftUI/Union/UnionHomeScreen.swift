@@ -88,7 +88,7 @@ final class UnionHomeScreen: ObservableObject {
 
     @Published private(set) var apps: [UnionHomeScreenApp] = []
     @Published private(set) var tasks: [UnionTask] = []
-    @Published var lastError: String?
+    @Published var lastError: String? { didSet { if let lastError { UnionLog.add("Home Screen apps: \(lastError)") } } }
     private var icons: [String: UIImage] = [:]
 
     private static var root: URL {
@@ -395,11 +395,8 @@ struct UnionHomeScreenSection: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .onTapGesture { store.lastError = nil }
             }
-            if filtered.isEmpty && store.tasks.isEmpty {
-                Text("Apps you add to the Home Screen from Browse appear here. Union keeps them signed and refreshed.")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+            if store.apps.isEmpty && store.tasks.isEmpty {
+                emptyCard
             }
             ForEach(filtered) { app in
                 UnionHomeScreenAppRow(app: app, icon: store.icon(for: app))
@@ -419,45 +416,46 @@ struct UnionHomeScreenSection: View {
         }
     }
 
+    /// One plain header: title, how many apps, and Refresh All.
     private var separator: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                line
-                Label("On your Home Screen", systemImage: "iphone")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(.secondary)
-                    .fixedSize()
-                line
-            }
-            HStack {
+        HStack(alignment: .firstTextBaseline) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text("Home Screen Apps")
                     .font(.system(.title3).bold())
-                Spacer()
-                if store.isBusy {
-                    ProgressView().padding(.trailing, 6)
-                } else if !store.apps.isEmpty {
-                    Button {
-                        Task { await store.refreshAll() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 15, weight: .semibold))
-                    }
-                    .accessibilityLabel("Refresh All Apps")
-                    .padding(.trailing, 6)
-                }
+                Text(store.apps.isEmpty ? "Signed and refreshed by Union"
+                     : (store.apps.count == 1 ? "1 app · refreshed by Union" : "\(store.apps.count) apps · refreshed by Union"))
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+            }
+            Spacer()
+            if store.isBusy {
+                ProgressView()
+            } else if !store.apps.isEmpty {
                 Button {
-                    withAnimation { DataManager.shared.model.selectedTab = .browse }
+                    Task { await store.refreshAll() }
                 } label: {
-                    Label("Get Apps", systemImage: "bag")
+                    Label("Refresh All", systemImage: "arrow.clockwise")
                         .font(.system(size: 14, weight: .semibold))
                 }
             }
         }
-        .padding(.top, 8)
+        .padding(.top, 12)
     }
 
-    private var line: some View {
-        Rectangle().fill(Color.secondary.opacity(0.35)).frame(height: 1)
+    private var emptyCard: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "apps.iphone")
+                .font(.system(size: 26))
+                .foregroundColor(.secondary)
+                .frame(width: 44)
+            Text("Apps you add to the Home Screen from Browse show up here. Union keeps them signed.")
+                .font(.footnote)
+                .foregroundColor(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 22, style: .continuous)
+            .strokeBorder(Color.secondary.opacity(0.3), style: StrokeStyle(lineWidth: 1, dash: [5, 4])))
     }
 }
 

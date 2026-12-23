@@ -3,16 +3,17 @@
 //
 //  On-device anisette for Union, built on AnisetteKit. Two fixes over the
 //  defaults SideStore used, both applied through AnisetteKit's own options:
-//  - the client info says "Mac OS X;" (Apple's servers reject "macOS;" since
-//    November 2026, SideStore issue #1745);
+//  - the client info is an older Mac ("Mac OS X;10.12.6"): with ADI's data
+//    Apple answers newer Mac identities with -29004 / -20970 (tested
+//    2026-12-24 against gsa.apple.com);
 //  - the device ID is sent in lowercase (uppercase gave Apple error -29004).
 //
 
 import AnisetteKit
 import Foundation
 
-private let clientInfo = "<MacBookPro18,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
-private let userAgent = "akd/1.0 CFNetwork/3860.100.1 Darwin/25.0.0"
+private let clientInfo = "<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+private let userAgent = "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"
 
 private final class ResultBox: @unchecked Sendable {
     var value: [String: Any] = [:]

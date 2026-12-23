@@ -3082,6 +3082,7 @@ dependencies = [
  "base64 0.23.1",
  "isideload",
  "libc",
+ "plist",
  "rootcause",
  "rustls",
  "serde",

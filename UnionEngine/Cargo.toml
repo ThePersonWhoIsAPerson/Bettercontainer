@@ -19,6 +19,7 @@ rootcause = "0.13.0"
 async-trait = "0.1.92"
 tracing = "0.1.44"
 base64 = "0.23.1"
+plist = "1.10"
 
 [profile.release]
 opt-level = "z"

@@ -22,6 +22,7 @@ final class UnionJIT: ObservableObject {
     @Published var lastResult: String?
 
     private func add(_ line: String) {
+        UnionLog.add("JIT: \(line)")
         log.append(line)
         if log.count > 200 { log.removeFirst(log.count - 200) }
     }
@@ -69,6 +70,7 @@ final class UnionJIT: ObservableObject {
                 lastResult = "JIT enabled for \(title)."
             } catch {
                 lastResult = "\(title): \(error.localizedDescription)"
+                UnionLog.add("JIT failed for \(bundleID): \(error)")
             }
             if pid > 0 { UnionDevice.finishLaunch(pid: pid) }
             running = nil

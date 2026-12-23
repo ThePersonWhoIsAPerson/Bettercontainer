@@ -111,6 +111,19 @@ struct LCSettingsView: View {
                     Text("Setup")
                 }
 
+                if sharedModel.multiLCStatus != 2 {
+                    Section {
+                        settingsRow("Certificates", icon: "checkmark.seal.fill", color: .mint,
+                                    subtitle: "View, export and revoke") { UnionCertificatesView() }
+                        settingsRow("App IDs", icon: "app.badge.fill", color: .cyan,
+                                    subtitle: "Weekly limit, expiry, delete") { UnionAppIDsView() }
+                        settingsRow("Devices", icon: "iphone", color: .blue,
+                                    subtitle: "Registered to your account") { UnionDevicesView() }
+                    } header: {
+                        Text("Apple Developer")
+                    }
+                }
+
                 Section {
                     settingsRow("Apps & Launching", icon: "square.stack.3d.up.fill", color: .purple,
                                 subtitle: "Multitasking, signing, hiding") { appsPage }
@@ -136,6 +149,8 @@ struct LCSettingsView: View {
                 }
 
                 Section {
+                    settingsRow("Debugging", icon: "ladybug.fill", color: .red,
+                                subtitle: "Checks, fixes and logs") { UnionDebugView() }
                     settingsRow("About Union", icon: "info.circle.fill", color: .indigo, subtitle: nil) { aboutPage }
                     if sharedModel.developerMode {
                         settingsRow("Developer", icon: "hammer.fill", color: .red, subtitle: "Debug options") { developerPage }
