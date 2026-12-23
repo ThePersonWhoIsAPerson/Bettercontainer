@@ -781,7 +781,7 @@ enum LCBuiltInJIT {
             }
             try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
-        throw "Airplane Mode was toggled but the device still isn't reachable. Check that LocalDevVPN is still connected. If your shortcut turns Airplane Mode back off, try a version that leaves it on (the Developer Disk Image must then already be mounted: tap Prepare JIT once on Wi-Fi after each reboot)."
+        throw "Airplane Mode was toggled and cellular is back, but the device still isn't reachable through LocalDevVPN. Check that LocalDevVPN reconnected after the toggle, then try again."
     }
 
     /// Attaches to `pid` and enables JIT. Where TXM is present the call keeps

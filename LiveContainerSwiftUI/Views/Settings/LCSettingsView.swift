@@ -833,9 +833,7 @@ extension LCSettingsView {
                 3. Set Airplane Mode: Off
                 4. Wait 5 seconds
 
-                When you launch a JIT app without Wi-Fi, LiveContainer runs it and comes back automatically. Keep LocalDevVPN connected.
-
-                If JIT still fails on cellular, remove steps 3-4 so Airplane Mode stays on while you use the app. Then the Developer Disk Image must already be mounted: tap Prepare JIT once on Wi-Fi after each reboot.
+                When you launch a JIT app without Wi-Fi, LiveContainer runs it and comes back automatically. You end up back on cellular; the connection drops for about 8 seconds while it runs. Keep LocalDevVPN connected.
                 """)
             }
         }
