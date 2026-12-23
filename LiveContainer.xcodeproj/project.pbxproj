@@ -192,6 +192,7 @@
 			membershipExceptions = (
 				BackgroundTasks.m,
 				DocumentPicker.m,
+				GuestPermissions.m,
 				Notification.m,
 				TweakLoader.m,
 				"UIKit+GuestHooks.m",
