@@ -6,6 +6,7 @@
 //
 
 import LocalAuthentication
+import Network
 import UIKit
 
 extension LCUtils {
@@ -548,6 +549,17 @@ enum LCBuiltInJIT {
     /// StikJIT's blocking calls must run in order on one serial queue.
     private static let queue = DispatchQueue(label: "com.kdt.livecontainer.builtin-stikjit", qos: .userInitiated)
 
+    private final class OnceFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = false
+        func claim() -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            if done { return false }
+            done = true
+            return true
+        }
+    }
+
     private final class LogBox {
         let handler: (String) -> Void
         init(_ handler: @escaping (String) -> Void) { self.handler = handler }
@@ -655,6 +667,121 @@ enum LCBuiltInJIT {
         if let error = ddiDirectory.path.withCString({ consume(fn($0)) }) {
             throw error
         }
+    }
+
+    // MARK: Cellular (no Wi-Fi) support
+    //
+    // iOS (26.4+) lockdownd refuses tunnel connections whose source is not on the
+    // Wi-Fi subnet, so on cellular the device can't reach its own debug services.
+    // StikDebug/SideStore document a workaround: with LocalDevVPN connected,
+    // toggle Airplane Mode. Apps can't toggle it, but Shortcuts can, so we run a
+    // user-made shortcut and come back automatically via x-callback-url.
+
+    static let defaultCellularShortcutName = "LiveContainer JIT"
+    static var cellularShortcutEnabled: Bool {
+        LCUtils.appGroupUserDefault.object(forKey: "LCCellularJITShortcutEnabled") as? Bool ?? true
+    }
+    static var cellularShortcutName: String {
+        let name = LCUtils.appGroupUserDefault.string(forKey: "LCCellularJITShortcutName") ?? ""
+        return name.trimmingCharacters(in: .whitespaces).isEmpty ? defaultCellularShortcutName : name
+    }
+
+    /// True when a Wi-Fi interface is up (LocalDevVPN's utun doesn't count).
+    static func isOnWiFi() async -> Bool {
+        await withCheckedContinuation { continuation in
+            let monitor = NWPathMonitor()
+            let once = OnceFlag()
+            monitor.pathUpdateHandler = { path in
+                guard once.claim() else { return }
+                let wifi = path.availableInterfaces.contains { $0.type == .wifi || $0.type == .wiredEthernet }
+                monitor.cancel()
+                continuation.resume(returning: wifi)
+            }
+            monitor.start(queue: DispatchQueue(label: "com.kdt.livecontainer.wifi-check"))
+        }
+    }
+
+    /// Can we open a TCP connection to the device's own lockdownd through LocalDevVPN?
+    static func isDeviceReachable(timeout: TimeInterval = 2) async -> Bool {
+        await withCheckedContinuation { continuation in
+            let connection = NWConnection(host: "10.7.0.1", port: 62078, using: .tcp)
+            let once = OnceFlag()
+            let finish: (Bool) -> Void = { ok in
+                guard once.claim() else { return }
+                connection.cancel()
+                continuation.resume(returning: ok)
+            }
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .ready: finish(true)
+                case .failed, .cancelled: finish(false)
+                case .waiting: finish(false)
+                default: break
+                }
+            }
+            connection.start(queue: DispatchQueue(label: "com.kdt.livecontainer.lockdown-probe"))
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { finish(false) }
+        }
+    }
+
+    /// Runs the Airplane Mode shortcut and waits until LiveContainer is back in front.
+    @MainActor
+    private static func runCellularShortcut() async -> Bool {
+        var components = URLComponents()
+        components.scheme = "shortcuts"
+        components.host = "x-callback-url"
+        components.path = "/run-shortcut"
+        components.queryItems = [
+            URLQueryItem(name: "name", value: cellularShortcutName),
+            URLQueryItem(name: "x-success", value: "livecontainer://cellular-jit-done"),
+            URLQueryItem(name: "x-error", value: "livecontainer://cellular-jit-done"),
+            URLQueryItem(name: "x-cancel", value: "livecontainer://cellular-jit-done"),
+        ]
+        guard let url = components.url, await UIApplication.shared.open(url) else { return false }
+
+        // Wait for: leave LiveContainer, then come back (or give up after 90 s).
+        return await withTaskGroup(of: Bool.self) { group in
+            group.addTask { @MainActor in
+                if UIApplication.shared.applicationState == .active {
+                    for await _ in NotificationCenter.default.notifications(named: UIApplication.didEnterBackgroundNotification) { break }
+                }
+                for await _ in NotificationCenter.default.notifications(named: UIApplication.didBecomeActiveNotification) { break }
+                return true
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: 90 * 1_000_000_000)
+                return false
+            }
+            let result = await group.next() ?? false
+            group.cancelAll()
+            return result
+        }
+    }
+
+    /// Call before launching a JIT app. On Wi-Fi this is a quick check; on
+    /// cellular it runs the Airplane Mode shortcut if the device can't reach itself.
+    static func ensureDeviceReachable(log: @escaping (String) -> Void) async throws {
+        if await isDeviceReachable() { return }
+        let onWiFi = await isOnWiFi()
+        if onWiFi {
+            throw "Can't reach this device through LocalDevVPN. Make sure LocalDevVPN is connected, then try again."
+        }
+        guard cellularShortcutEnabled else {
+            throw "No Wi-Fi. Turn on cellular data, connect LocalDevVPN, toggle Airplane Mode, then try again (or enable \"Cellular: run Airplane Mode shortcut\" in Settings)."
+        }
+        log("No Wi-Fi: running the \"\(cellularShortcutName)\" shortcut to toggle Airplane Mode...")
+        guard await runCellularShortcut() else {
+            throw "Couldn't run the \"\(cellularShortcutName)\" shortcut. Create it in the Shortcuts app (Settings → JIT shows how), or rename it in Settings."
+        }
+        // Give the network a moment to settle after Airplane Mode changes.
+        for _ in 0..<15 {
+            if await isDeviceReachable() {
+                log("Device reachable over cellular.")
+                return
+            }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        throw "Airplane Mode was toggled but the device still isn't reachable. Check that LocalDevVPN is still connected. If your shortcut turns Airplane Mode back off, try a version that leaves it on (the Developer Disk Image must then already be mounted: tap Prepare JIT once on Wi-Fi after each reboot)."
     }
 
     /// Attaches to `pid` and enables JIT. Where TXM is present the call keeps

@@ -65,6 +65,9 @@ struct LCSettingsView: View {
     @State private var builtInJITHasPairingFile = LCBuiltInJIT.hasPairingFile
     @State private var builtInJITStatus = ""
     @State private var builtInJITPreparing = false
+    @AppStorage("LCCellularJITShortcutEnabled", store: LCUtils.appGroupUserDefault) var cellularJITShortcutEnabled = true
+    @AppStorage("LCCellularJITShortcutName", store: LCUtils.appGroupUserDefault) var cellularJITShortcutName = LCBuiltInJIT.defaultCellularShortcutName
+    @State private var cellularJITHelpShown = false
     
     @State var store : Store = .Unknown
     
@@ -199,7 +202,7 @@ struct LCSettingsView: View {
                     Text("JIT")
                 } footer: {
                     if JITEnabler == .BuiltInStikJIT {
-                        Text("Built-in StikJIT enables JIT inside LiveContainer without opening StikDebug. Requires iOS 17.4+, Developer Mode, a pairing file and LocalDevVPN connected. JIT apps always open as a LiveProcess, so keep LiveContainer open (multitask window mode is recommended) while using them. Without Wi-Fi: turn on cellular data, connect LocalDevVPN, then turn on Airplane Mode before launching the app.")
+                        Text("Built-in StikJIT enables JIT inside LiveContainer without opening StikDebug. Requires iOS 17.4+, Developer Mode, a pairing file and LocalDevVPN connected. JIT apps always open as a LiveProcess, so keep LiveContainer open (multitask window mode is recommended) while using them. Without Wi-Fi, LiveContainer can toggle Airplane Mode for you through a Shortcut (see below).")
                     } else {
                         Text("lc.settings.JitDesc".loc)
                     }
@@ -799,6 +802,42 @@ extension LCSettingsView {
         }
         Toggle(isOn: $builtInJITForceScript) {
             Text("Force JIT Script")
+        }
+        Toggle(isOn: $cellularJITShortcutEnabled) {
+            Text("Cellular: run Airplane Mode shortcut")
+        }
+        if cellularJITShortcutEnabled {
+            HStack {
+                Text("Shortcut name")
+                Spacer()
+                TextField(LCBuiltInJIT.defaultCellularShortcutName, text: $cellularJITShortcutName)
+                    .multilineTextAlignment(.trailing)
+                    .autocorrectionDisabled()
+            }
+            Button {
+                cellularJITHelpShown = true
+            } label: {
+                Text("How to create the shortcut")
+            }
+            .alert("Cellular JIT shortcut", isPresented: $cellularJITHelpShown) {
+                Button("Open Shortcuts") {
+                    if let url = URL(string: "shortcuts://create-shortcut") { UIApplication.shared.open(url) }
+                }
+                Button("lc.common.ok".loc, role: .cancel) { }
+            } message: {
+                Text("""
+                In the Shortcuts app, create a shortcut named "\(cellularJITShortcutName)" with these actions:
+
+                1. Set Airplane Mode: On
+                2. Wait 3 seconds
+                3. Set Airplane Mode: Off
+                4. Wait 5 seconds
+
+                When you launch a JIT app without Wi-Fi, LiveContainer runs it and comes back automatically. Keep LocalDevVPN connected.
+
+                If JIT still fails on cellular, remove steps 3-4 so Airplane Mode stays on while you use the app. Then the Developer Disk Image must already be mounted: tap Prepare JIT once on Wi-Fi after each reboot.
+                """)
+            }
         }
         Button(role: .destructive) {
             do {
