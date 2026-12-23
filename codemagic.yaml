@@ -1,0 +1,19 @@
+# Generic: builds an iPhone project from a zip given when the build is started.
+workflows:
+  build-app:
+    name: Build app
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    environment:
+      xcode: 27.2
+    scripts:
+      - name: Get source
+        script: |
+          curl -fsSL -o src.zip "$SRC_URL"
+          echo "$SRC_SHA  src.zip" | shasum -a 256 -c -
+          mkdir src && unzip -q src.zip -d src
+      - name: Build
+        script: |
+          cd src/*/ && bash ./build-ipa.sh && mv ./*.ipa "$CM_BUILD_DIR/"
+    artifacts:
+      - "*.ipa"
