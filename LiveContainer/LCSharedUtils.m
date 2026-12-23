@@ -449,6 +449,7 @@ static const NSInteger LCJITEnablerBuiltInStikJIT = 7;
 static id LCJITHelperExtension = nil;          // keeps the NSExtension alive while it runs
 static BOOL LCJITRequestRunning = NO;          // one request at a time (guarded by main queue)
 static volatile BOOL LCJITHelperExited = NO;   // the helper process ended (normally or not)
+static volatile BOOL LCJITAttached = NO;        // the helper's debugger is attached to the requesting process
 
 // One JIT attempt's log. Only the request's background thread appends to it.
 #define JLOG(log, fmt, ...) [(log) add:[NSString stringWithFormat:(fmt), ##__VA_ARGS__]]
@@ -714,10 +715,18 @@ static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunSho
 
     // The helper writes its result when it's done. While it attaches this
     // process is paused, which is fine: the wait just continues afterwards.
+    // As soon as the debugger is attached, LCJITAttached lets a paused app launch
+    // continue: the JIT script only finishes once the app runs its own JIT setup,
+    // so the launch must not wait for the helper's final result.
     NSDictionary *result = nil;
     int graceAfterExit = 8;                         // 2 s for the result file after the helper exits
+    CFAbsoluteTime helperStart = CFAbsoluteTimeGetCurrent();
     for(int i = 0; i < 600 && !result; i++) {      // up to 150 s (first run may download the Developer Disk Image)
         usleep(250 * 1000);
+        if(!LCJITAttached && LCJITIsDebugged(pid)) {
+            JLOG(log, @"Debugger attached after %.1f s; the app can continue.", CFAbsoluteTimeGetCurrent() - helperStart);
+            LCJITAttached = YES;
+        }
         result = [NSDictionary dictionaryWithContentsOfFile:resultPath];
         if(!result && LCJITHelperExited && --graceAfterExit <= 0) break;
     }
@@ -746,12 +755,21 @@ static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunSho
 + (void)requestBuiltInJITForPID:(pid_t)pid scriptBase64:(NSString *)script canRunShortcuts:(BOOL)canRunShortcuts dataIsOff:(BOOL)dataIsOff logName:(NSString *)logName completion:(void (^)(NSString *error))completion {
     LCJITLog *log = logName.length ? [LCJITLog continueLogNamed:logName title:@"Built-in StikJIT"] : [LCJITLog startWithTitle:@"Built-in StikJIT"];
     dispatch_async(dispatch_get_main_queue(), ^{
+        if(LCJITIsDebugged(pid)) {
+            // JIT is already on (for example the app asks again after "Launch with JIT"),
+            // even if the helper from that attach is still finishing.
+            [log add:@"Already debugged (JIT already on), nothing to do."];
+            NSString *error = [log finishWithError:nil];
+            if(completion) completion(error);
+            return;
+        }
         if(LCJITRequestRunning) {
             NSString *error = [log finishWithError:@"JIT is already being turned on. Wait a few seconds; if nothing happens, close the app and try again."];
             if(completion) completion(error);
             return;
         }
         LCJITRequestRunning = YES;
+        LCJITAttached = NO;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             BOOL dataOff = dataIsOff;
             NSString *error = LCJITPerformRequest(pid, script, canRunShortcuts, &dataOff, log);
@@ -806,17 +824,21 @@ static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunSho
 
     __block BOOL finished = NO;
     __block NSString *result = nil;
+    LCJITAttached = NO;
     [self requestBuiltInJITForPID:getpid() scriptBase64:script canRunShortcuts:NO dataIsOff:dataIsOff completion:^(NSString *error) {
         result = error;
         finished = YES;
     }];
-    // Spin the main run loop (completion arrives on the main queue).
+    // Spin the main run loop (completion arrives on the main queue) until the
+    // debugger is attached or the request ends. Once attached the app must run:
+    // the JIT script finishes only when the app itself asks for its JIT memory.
     CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 170;
-    while(!finished && CFAbsoluteTimeGetCurrent() < deadline) {
+    while(!finished && !LCJITAttached && CFAbsoluteTimeGetCurrent() < deadline) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
     }
-    if(!finished) return @"Timed out waiting for Built-in StikJIT.";
-    return result;
+    if(finished) return result;
+    if(LCJITAttached) return nil;
+    return @"Timed out waiting for Built-in StikJIT.";
 }
 
 @end
