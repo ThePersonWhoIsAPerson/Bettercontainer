@@ -22,6 +22,7 @@ struct LCBrowseHome: View {
     let onSelect: (LCBrowseEntry) -> Void
     let onCategory: (LCBrowseCategory) -> Void
     let onSource: (URL) -> Void
+    let onSeeAll: (LCBrowseShelf) -> Void
 
     private var screenWidth: CGFloat { UIScreen.main.bounds.width }
 
@@ -46,14 +47,14 @@ struct LCBrowseHome: View {
         return Array((withPictures.count >= 3 ? withPictures : unique).prefix(6))
     }
 
-    private var topApps: [LCBrowseEntry] { Array(unique.filter { $0.app.category != "games" }.prefix(12)) }
-    private var topGames: [LCBrowseEntry] { Array(unique.filter { $0.app.category == "games" }.prefix(12)) }
+    /// Full lists; the shelves show the first 12 and "See All" opens the rest.
+    private var topApps: [LCBrowseEntry] { unique.filter { $0.app.category != "games" } }
+    private var topGames: [LCBrowseEntry] { unique.filter { $0.app.category == "games" } }
 
     private var newAndUpdated: [LCBrowseEntry] {
-        Array(unique
+        unique
             .filter { $0.app.latestVersion?.releaseDate != nil }
             .sorted { ($0.app.latestVersion?.releaseDate ?? .distantPast) > ($1.app.latestVersion?.releaseDate ?? .distantPast) }
-            .prefix(12))
     }
 
     var body: some View {
@@ -103,10 +104,32 @@ struct LCBrowseHome: View {
 
     // MARK: Shelves (three rows that swipe sideways, like the App Store)
 
-    private func shelf(title: String, subtitle: String?, items: [LCBrowseEntry], showsDate: Bool = false) -> some View {
+    private func shelf(title: String, subtitle: String?, items all: [LCBrowseEntry], showsDate: Bool = false) -> some View {
+        let items = Array(all.prefix(12))
         let columns = stride(from: 0, to: items.count, by: 3).map { Array(items[$0..<min($0 + 3, items.count)]) }
         return VStack(alignment: .leading, spacing: 6) {
-            sectionHeader(title, subtitle: subtitle)
+            Button {
+                onSeeAll(LCBrowseShelf(title: title, entries: all))
+            } label: {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 6) {
+                            Text(title).font(.system(size: 22, weight: .bold)).foregroundColor(.primary)
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 17, weight: .bold))
+                                .foregroundColor(.secondary)
+                        }
+                        if let subtitle {
+                            Text(subtitle).font(.system(size: 15)).foregroundColor(.secondary)
+                        }
+                    }
+                    Spacer()
+                    Text("See All").font(.system(size: 16)).foregroundColor(.accentColor)
+                }
+                .padding(.horizontal, 20)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(BasicButtonStyle())
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 16) {
                     ForEach(columns.indices, id: \.self) { index in

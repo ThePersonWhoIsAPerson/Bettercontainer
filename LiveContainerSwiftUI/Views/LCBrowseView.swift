@@ -221,7 +221,7 @@ extension View {
     @ViewBuilder
     func lcDismissKeyboardOnScroll() -> some View {
         if #available(iOS 16.0, *) {
-            self.scrollDismissesKeyboard(.immediately)
+            self.scrollDismissesKeyboard(.interactively)
         } else {
             self
         }
@@ -280,7 +280,8 @@ struct LCBrowseView: View {
     @AppStorage("LCBrowseSourceFilter") private var sourceFilter = ""
     @State private var selectedEntry: LCBrowseEntry?
     @State private var category: LCBrowseCategory = .all
-    @State private var isSearching = false
+    /// "See All" from a front-page shelf (Top Apps, New & Updated, ...).
+    @State private var shelf: LCBrowseShelf?
     @State private var isManagingSources = false
     @State private var errorMessage: String?
     @State private var handledInitialLink = false
@@ -302,7 +303,6 @@ struct LCBrowseView: View {
         let present = Set(sourceEntries.compactMap { $0.app.category })
         var list: [LCBrowseCategory] = [.all]
         if present.contains("games") { list.append(.games) }
-        list.append(.apps)
         for (id, title, icon) in LCBrowseCategory.known where present.contains(id) {
             list.append(LCBrowseCategory(id: id, title: title, icon: icon))
         }
@@ -315,7 +315,7 @@ struct LCBrowseView: View {
 
     private var entries: [LCBrowseEntry] {
         let query = searchContext.debouncedQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return sourceEntries.filter { entry in
+        return (shelf?.entries ?? sourceEntries).filter { entry in
             let app = entry.app
             guard category.matches(app) else { return false }
             guard !query.isEmpty else { return true }
@@ -328,7 +328,18 @@ struct LCBrowseView: View {
 
     /// The App Store-style front page shows when nothing narrows the list.
     private var showsHome: Bool {
-        trimmedQuery.isEmpty && category == .all && sourceFilter.isEmpty
+        trimmedQuery.isEmpty && category == .all && sourceFilter.isEmpty && shelf == nil
+    }
+
+    /// Back to the front page: clears the search, category, source and shelf.
+    private func goHome() {
+        searchFocused = false
+        withAnimation(.easeInOut(duration: 0.2)) {
+            searchContext.query = ""
+            category = .all
+            sourceFilter = ""
+            shelf = nil
+        }
     }
 
     private var isLoading: Bool {
@@ -358,6 +369,9 @@ struct LCBrowseView: View {
                         },
                         onSource: { url in
                             withAnimation { sourceFilter = url.absoluteString }
+                        },
+                        onSeeAll: { item in
+                            withAnimation(.easeInOut(duration: 0.2)) { shelf = item }
                         }
                     )
                     .lcDismissKeyboardOnScroll()
@@ -434,13 +448,6 @@ struct LCBrowseView: View {
             sharedModel.deepLink = nil
             handleURL(link)
         }
-        .onChange(of: searchFocused) { focused in
-            if !focused {
-                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                    isSearching = false
-                }
-            }
-        }
         .onChange(of: categories) { list in
             if !list.contains(category) { category = .all }
         }
@@ -464,7 +471,23 @@ struct LCBrowseView: View {
     private var feed: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 30) {
-                ForEach(groupedEntries, id: \.url) { group in
+                if let shelf {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(shelf.title)
+                            .font(.system(size: 28, weight: .bold))
+                            .padding(.horizontal, 20)
+                            .padding(.bottom, 4)
+                        ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                            LCBrowseRow(entry: entry, showsDivider: index < entries.count - 1)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    searchFocused = false
+                                    selectedEntry = entry
+                                }
+                        }
+                    }
+                }
+                ForEach(shelf == nil ? groupedEntries : [], id: \.url) { group in
                     VStack(alignment: .leading, spacing: 0) {
                         Button {
                             withAnimation {
@@ -510,43 +533,35 @@ struct LCBrowseView: View {
         }
     }
 
-    // MARK: Top bar (search + categories)
+    // MARK: Top bar (back + search, then categories)
 
     private var topBar: some View {
-        LCGlassContainer {
-            HStack(spacing: 8) {
-                if isSearching {
+        VStack(spacing: 8) {
+            LCGlassContainer {
+                HStack(spacing: 8) {
+                    if !showsHome {
+                        Button(action: goHome) {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(.primary)
+                                .frame(width: 40, height: 40)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(BasicButtonStyle())
+                        .lcGlass(Circle())
+                        .accessibilityLabel("Back")
+                        .transition(.opacity.combined(with: .scale(scale: 0.8)))
+                    }
                     searchField
-                } else {
-                    searchButton
-                    categoryChips
                 }
             }
+            .padding(.horizontal)
+            if trimmedQuery.isEmpty && shelf == nil && categories.count > 1 {
+                categoryChips
+            }
         }
-        .padding(.horizontal)
         .padding(.vertical, 8)
-        .frame(height: 56)
-    }
-
-    private var searchButton: some View {
-        Button {
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
-                isSearching = true
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                searchFocused = true
-            }
-        } label: {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundColor(trimmedQuery.isEmpty ? .primary : .white)
-                .frame(width: 40, height: 40)
-                .contentShape(Circle())
-        }
-        .buttonStyle(BasicButtonStyle())
-        .lcGlass(Circle(), tint: trimmedQuery.isEmpty ? nil : .accentColor)
-        .lcGlassID("search", in: glassNamespace)
-        .accessibilityLabel("Search")
+        .animation(.easeInOut(duration: 0.2), value: showsHome)
     }
 
     private var searchField: some View {
@@ -574,34 +589,15 @@ struct LCBrowseView: View {
         .frame(maxWidth: .infinity)
         .lcGlass(Capsule())
         .lcGlassID("search", in: glassNamespace)
-        .transition(.opacity.combined(with: .scale(scale: 0.9, anchor: .leading)))
     }
 
     private var categoryChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                if !trimmedQuery.isEmpty {
-                    // The search is hidden but still filtering: show it as a chip.
-                    HStack(spacing: 6) {
-                        Text("“\(trimmedQuery)”")
-                            .lineLimit(1)
-                        Button {
-                            withAnimation { searchContext.query = "" }
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                        }
-                        .buttonStyle(BasicButtonStyle())
-                    }
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 14)
-                    .frame(height: 36)
-                    .lcGlass(Capsule(), tint: .accentColor)
-                }
-                ForEach(categories) { item in
+                ForEach(categories.filter { $0 != .all }) { item in
                     let selected = item == category
                     Button {
-                        withAnimation(.easeInOut(duration: 0.2)) { category = item }
+                        withAnimation(.easeInOut(duration: 0.2)) { category = selected ? .all : item }
                     } label: {
                         Label(item.title, systemImage: item.icon)
                             .font(.system(size: 14, weight: .semibold))
@@ -614,9 +610,9 @@ struct LCBrowseView: View {
                     .lcGlass(Capsule(), tint: selected ? .accentColor : nil)
                 }
             }
+            .padding(.horizontal)
             .padding(.vertical, 2)
         }
-        .transition(.opacity)
     }
 
     // MARK: Sources
@@ -1140,4 +1136,10 @@ private struct LCBrowseVersionHistoryView: View {
         .navigationTitle("Version History")
         .navigationBarTitleDisplayMode(.inline)
     }
+}
+
+/// A front-page shelf opened as a full list ("See All").
+struct LCBrowseShelf: Equatable {
+    let title: String
+    let entries: [LCBrowseEntry]
 }
