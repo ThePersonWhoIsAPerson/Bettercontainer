@@ -8,6 +8,7 @@
 
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // MARK: - Shared
 
@@ -539,6 +540,14 @@ struct UnionClientConfigView: View {
     @AppStorage(UnionAnisetteConfig.userAgentKey) private var userAgent = ""
     @AppStorage(UnionAnisetteConfig.attemptsKey) private var attempts = 6
     @State private var message: String?
+    @State private var importing = false
+    @State private var exportURL: URL?
+    @ObservedObject private var account = UnionAccount.shared
+
+    private var server: String {
+        let s = account.anisetteURL.trimmingCharacters(in: .whitespaces)
+        return s.isEmpty ? UnionAccount.defaultAnisetteURL : s
+    }
 
     private var identityFolders: [URL] {
         let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -631,6 +640,31 @@ struct UnionClientConfigView: View {
             }
 
             Section {
+                Button {
+                    importing = true
+                } label: {
+                    Label("Import Identity…", systemImage: "square.and.arrow.down")
+                }
+                Button {
+                    let file = UnionAnisetteConfig.identityFile(for: server)
+                    guard FileManager.default.fileExists(atPath: file.path) else {
+                        message = "There is no saved identity for \(URL(string: server)?.host ?? server) yet."
+                        return
+                    }
+                    let copy = FileManager.default.temporaryDirectory.appendingPathComponent("Union Anisette Identity.plist")
+                    try? FileManager.default.removeItem(at: copy)
+                    try? FileManager.default.copyItem(at: file, to: copy)
+                    exportURL = copy
+                } label: {
+                    Label("Export Identity", systemImage: "square.and.arrow.up")
+                }
+            } header: {
+                Text("Known-Good Identity")
+            } footer: {
+                Text("Like SideStore's account import: use an anisette identity Apple already accepted, so Union doesn't have to make new ones. It is used with the server chosen above (\(URL(string: server)?.host ?? server)).")
+            }
+
+            Section {
                 Button("Reset to Defaults") {
                     UnionAnisetteConfig.resetToDefaults()
                     clientInfo = ""; userAgent = ""; attempts = 6
@@ -642,5 +676,19 @@ struct UnionClientConfigView: View {
         .navigationTitle("Client Config")
         .navigationBarTitleDisplayMode(.inline)
         .onDisappear { UnionAnisetteConfig.apply() }
+        .fileImporter(isPresented: $importing, allowedContentTypes: [.propertyList, .xml, .data]) { result in
+            do {
+                let url = try result.get()
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                try UnionAnisetteConfig.importIdentity(try Data(contentsOf: url), for: server)
+                message = "Identity imported for \(URL(string: server)?.host ?? server). Now tap Sign In."
+            } catch {
+                message = error.localizedDescription
+            }
+        }
+        .sheet(item: Binding(get: { exportURL.map(UnionShareItem.init) }, set: { exportURL = $0?.url })) { item in
+            UnionShareSheet(items: [item.url])
+        }
     }
 }

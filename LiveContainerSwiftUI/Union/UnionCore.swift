@@ -550,6 +550,32 @@ enum UnionAnisetteConfig {
         UnionLibrary.symbol(UnionLibrary.engine, "ue_set_max_attempts", as: SetAttempts.self)?(UInt32(attempts))
     }
 
+    /// Where the engine keeps the saved anisette identity for a server
+    /// (matches the engine's folder naming).
+    static func identityFile(for server: String) -> URL {
+        let name = server.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .map { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == ".") ? String($0) : "_" }.joined()
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Union/Engine/anisette-v2/\(name)/ani_state")
+    }
+
+    /// Imports an anisette identity Apple already accepted (like SideStore's
+    /// account import): a plist with keychain_identifier and adi_pb.
+    static func importIdentity(_ data: Data, for server: String) throws {
+        guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let identifier = plist["keychain_identifier"] as? Data, identifier.count == 16,
+              let adi = plist["adi_pb"] as? Data, !adi.isEmpty else {
+            throw UnionError("This isn't an anisette identity file.")
+        }
+        let file = identityFile(for: server)
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let clean = try PropertyListSerialization.data(fromPropertyList: ["keychain_identifier": identifier, "adi_pb": adi],
+                                                       format: .xml, options: 0)
+        try clean.write(to: file, options: .atomic)
+        UnionLog.add("Imported an anisette identity for \(server)")
+    }
+
     static func resetToDefaults() {
         for key in [clientInfoKey, userAgentKey, attemptsKey] { UserDefaults.standard.removeObject(forKey: key) }
     }
@@ -601,8 +627,7 @@ private let unionQuestionCallback: @convention(c) (UnsafeMutableRawPointer?, Uns
 @MainActor
 final class UnionAccount: ObservableObject {
     static let shared = UnionAccount()
-    /// Built-in anisette servers, tried in order if Apple rejects one.
-    /// litnis.xyz is last: on 2026-12-24 Apple answered its data with -29004.
+    /// Built-in anisette servers offered in Settings (only the chosen one is used).
     nonisolated static let builtInAnisetteServers = ["https://ani.sidestore.io", "https://litnis.xyz/ani"]
     nonisolated static let defaultAnisetteURL = builtInAnisetteServers[0]
     /// The identity Apple accepts with anisette from servers and AnisetteKit
@@ -750,10 +775,8 @@ final class UnionAccount: ObservableObject {
             servers = [nil]
         } else {
             let chosen = anisetteURL.trimmingCharacters(in: .whitespaces).isEmpty ? Self.defaultAnisetteURL : anisetteURL.trimmingCharacters(in: .whitespaces)
+            // Only the server the user chose (no automatic switch to another one).
             servers = [chosen]
-            if Self.builtInAnisetteServers.contains(chosen) {
-                servers += Self.builtInAnisetteServers.filter { $0 != chosen }.map { Optional($0) }
-            }
         }
         // Fixed name, so Union finds and reuses its own certificate.
         let machine = "Union"
