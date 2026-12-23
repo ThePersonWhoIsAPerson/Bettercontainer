@@ -1,0 +1,29 @@
+# Codemagic build (free individual plan: 500 macOS M2 minutes/month).
+# Same steps as .github/workflows/build.yml, for when GitHub's Mac runners are busy.
+# Start builds manually in Codemagic; no automatic triggers, so free minutes aren't spent on every push.
+workflows:
+  livecontainer-sidestore:
+    name: LiveContainer+SideStore (built-in StikJIT)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      vars:
+        scheme: LiveContainer
+        archive_path: archive
+    scripts:
+      - name: Tools and submodules
+        script: |
+          xcodebuild -version && swift --version
+          command -v wget >/dev/null || brew install wget
+          git submodule update --init --recursive
+      - name: Archive
+        script: |
+          xcodebuild archive -archivePath "$archive_path" -scheme "$scheme" -project LiveContainer.xcodeproj \
+            -sdk iphoneos -arch arm64 -configuration Release -quiet
+      - name: Create IPA
+        script: |
+          sh .github/build_github.sh
+    artifacts:
+      - LiveContainer+SideStore.ipa
+      - LiveContainer.ipa
