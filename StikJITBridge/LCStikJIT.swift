@@ -125,8 +125,14 @@ public func lc_stikjit_reset_ddi(_ ddiDirectory: UnsafePointer<CChar>) -> Unsafe
 private final class HelperLog: @unchecked Sendable {
     private let lock = NSLock()
     private var lines: [String] = []
+    private let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
     func add(_ line: String) {
-        lock.lock(); lines.append(line); lock.unlock()
+        lock.lock(); lines.append("\(formatter.string(from: Date())) \(line)"); lock.unlock()
     }
     var all: [String] {
         lock.lock(); defer { lock.unlock() }
@@ -154,6 +160,7 @@ public func lc_stikjit_helper_main(_ argc: Int32,
                                    _ apple: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32 {
     let info = helperLaunchInfo()
     let log = HelperLog()
+    log.add("Helper started (pid \(getpid())).")
 
     func resolve(_ key: String) -> URL? {
         guard let data = info[key] as? Data else { return nil }
@@ -187,6 +194,7 @@ public func lc_stikjit_helper_main(_ argc: Int32,
     var script: StikJIT.Script = .universal
     if let value = info["scriptBase64"] as? String, !value.isEmpty { script = .customBase64(value) }
     let forceScript = (info["forceScript"] as? NSNumber)?.boolValue ?? false
+    log.add("Attaching to pid \(pid) (script: \(info["scriptBase64"] == nil ? "universal" : "custom"), force script: \(forceScript)).")
 
     do {
         try ddiDirectory.path.withCString { ddi in
@@ -198,8 +206,10 @@ public func lc_stikjit_helper_main(_ argc: Int32,
                                   preparationProgress: { log.add(describe($0)) },
                                   progress: { log.add($0) })
         }
+        log.add("Done.")
         finish(nil)
     } catch {
+        log.add("Failed: \(error.localizedDescription)")
         finish(error.localizedDescription)
     }
 }

@@ -796,14 +796,39 @@ enum LCBuiltInJIT {
 
     /// Reachability check, `enable`, then mobile data back on if it was turned off.
     static func enableReachable(pid: Int32, scriptBase64: String?, log: @escaping (String) -> Void) async throws {
-        let turnedDataOff = try await ensureDeviceReachable(log: log)
+        let lines = JITLogLines()
+        let logged: (String) -> Void = { message in
+            lines.add(message)
+            log(message)
+        }
+        logged("Request for pid \(pid) from LiveContainer (multitask app).")
+        var turnedDataOff = false
         do {
-            try await enable(pid: pid, scriptBase64: scriptBase64, log: log)
+            turnedDataOff = try await ensureDeviceReachable(log: logged)
+            try await enable(pid: pid, scriptBase64: scriptBase64, log: logged)
         } catch {
-            if turnedDataOff { await restoreCellular(log: log) }
+            if turnedDataOff { await restoreCellular(log: logged) }
+            logged("Result: \(error.localizedDescription)")
+            if LCSharedUtils.saveJITLog(lines.all, succeeded: false) != nil {
+                throw "\(error.localizedDescription)\n\nA log was saved in Settings → JIT → JIT Logs."
+            }
             throw error
         }
-        if turnedDataOff { await restoreCellular(log: log) }
+        if turnedDataOff { await restoreCellular(log: logged) }
+        logged("Result: JIT enabled")
+        _ = LCSharedUtils.saveJITLog(lines.all, succeeded: true)
+    }
+
+    private final class JITLogLines: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lines: [String] = []
+        func add(_ line: String) {
+            lock.lock(); lines.append("\(LCSharedUtils.jitLogTimestamp()) \(line)"); lock.unlock()
+        }
+        var all: [String] {
+            lock.lock(); defer { lock.unlock() }
+            return lines
+        }
     }
 
     /// Attaches to `pid` and enables JIT. Where TXM is present the call keeps

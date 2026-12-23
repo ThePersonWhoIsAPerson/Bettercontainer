@@ -450,6 +450,9 @@ static id LCJITHelperExtension = nil;          // keeps the NSExtension alive wh
 static BOOL LCJITRequestRunning = NO;          // one request at a time (guarded by main queue)
 static volatile BOOL LCJITHelperExited = NO;   // the helper process ended (normally or not)
 
+// One JIT attempt's log. Only the request's background thread appends to it.
+#define JLOG(log, fmt, ...) [(log) addObject:[NSString stringWithFormat:@"%@ %@", [LCSharedUtils jitLogTimestamp], [NSString stringWithFormat:(fmt), ##__VA_ARGS__]]]
+
 static BOOL LCJITIsDebugged(pid_t pid) {
     uint32_t flags = 0;
     if(csops(pid, 0, &flags, sizeof(flags)) != 0) return NO;
@@ -646,11 +649,15 @@ static NSString *LCJITStartHelper(pid_t pid, NSString *script, NSString *pairing
     return ok ? nil : @"The JIT helper process failed to start.";
 }
 
-static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunShortcuts, BOOL *dataIsOff) {
+static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunShortcuts, BOOL *dataIsOff, NSMutableArray<NSString *> *log) {
+    JLOG(log, @"Request for pid %d (script: %@, can run shortcuts: %@, data already off: %@)", pid, script.length ? @"custom" : @"universal", canRunShortcuts ? @"yes" : @"no", *dataIsOff ? @"yes" : @"no");
     if([NSUserDefaults.lcSharedDefaults integerForKey:@"LCJITEnablerType"] != LCJITEnablerBuiltInStikJIT) {
         return @"This app asked for JIT. Select Built-in StikJIT in LiveContainer → Settings → JIT so it can be turned on automatically.";
     }
-    if(LCJITIsDebugged(pid)) return nil;
+    if(LCJITIsDebugged(pid)) {
+        JLOG(log, @"Already debugged (JIT already on), nothing to do.");
+        return nil;
+    }
 
     const char *home = getenv("LC_HOME_PATH");
     NSString *lcHome = home ? @(home) : NSHomeDirectory();
@@ -662,8 +669,12 @@ static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunSho
     }
     [fm createDirectoryAtPath:ddiDir withIntermediateDirectories:YES attributes:nil error:nil];
 
-    if(!LCJITDeviceReachable(1.0)) {
-        if(LCJITIsOnWiFi()) {
+    BOOL onWiFi = LCJITIsOnWiFi();
+    JLOG(log, @"Network: %@", onWiFi ? @"Wi-Fi" : @"no Wi-Fi (cellular)");
+    BOOL reachableNow = LCJITDeviceReachable(1.0);
+    JLOG(log, @"Device reachable through LocalDevVPN (10.7.0.1:62078): %@", reachableNow ? @"yes" : @"no");
+    if(!reachableNow) {
+        if(onWiFi) {
             return @"Can't reach this device through LocalDevVPN. Make sure LocalDevVPN is connected, then try again.";
         }
         if(!LCJITCellularShortcutsEnabled()) {
@@ -674,16 +685,20 @@ static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunSho
                 return @"No Wi-Fi, and the cellular shortcut can't run at this moment. Try again from inside the app.";
             }
             NSString *offName = LCJITShortcutName(@"LCCellularJITOffShortcutName", @"TurnOffData");
+            JLOG(log, @"Running shortcut \"%@\"...", offName);
             if(!LCJITRunShortcut(offName)) {
+                JLOG(log, @"Shortcut didn't run or didn't come back.");
                 return [NSString stringWithFormat:@"Couldn't run the \"%@\" shortcut. It's the one SideStore's Cellular Refresh uses; check it exists in the Shortcuts app.", offName];
             }
             *dataIsOff = YES;
+            JLOG(log, @"Shortcut done, mobile data off.");
         }
         BOOL reachable = NO;
         for(int i = 0; i < 40 && !reachable; i++) {
             reachable = LCJITDeviceReachable(0.5);
             if(!reachable) usleep(200 * 1000);
         }
+        JLOG(log, @"Reachable after data off: %@", reachable ? @"yes" : @"no");
         if(!reachable) {
             return @"Mobile data is off, but the device still isn't reachable through LocalDevVPN. Check LocalDevVPN is connected, then try again.";
         }
@@ -692,8 +707,10 @@ static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunSho
     NSString *resultName = [NSString stringWithFormat:@"helper-result-%d.plist", pid];
     NSString *resultPath = [ddiDir stringByAppendingPathComponent:resultName];
     [fm removeItemAtPath:resultPath error:nil];
+    JLOG(log, @"Starting the helper process...");
     NSString *error = LCJITStartHelper(pid, script, pairingDir, ddiDir, resultName);
     if(error) return error;
+    JLOG(log, @"Helper started, waiting for its result...");
 
     // The helper writes its result when it's done. While it attaches this
     // process is paused, which is fine: the wait just continues afterwards.
@@ -705,6 +722,10 @@ static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunSho
         if(!result && LCJITHelperExited && --graceAfterExit <= 0) break;
     }
     [fm removeItemAtPath:resultPath error:nil];
+    JLOG(log, @"Helper %@. Process debugged now: %@", result ? @"reported back" : (LCJITHelperExited ? @"exited without a result" : @"timed out"), LCJITIsDebugged(pid) ? @"yes" : @"no");
+    for(NSString *line in result[@"log"]) {
+        if([line isKindOfClass:NSString.class]) [log addObject:[@"  [helper] " stringByAppendingString:line]];
+    }
     if(!result) {
         if(LCJITIsDebugged(pid)) return nil;
         return LCJITHelperExited ? @"The JIT helper stopped unexpectedly." : @"The JIT helper didn't finish in time.";
@@ -721,19 +742,27 @@ static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunSho
 + (void)requestBuiltInJITForPID:(pid_t)pid scriptBase64:(NSString *)script canRunShortcuts:(BOOL)canRunShortcuts dataIsOff:(BOOL)dataIsOff completion:(void (^)(NSString *error))completion {
     dispatch_async(dispatch_get_main_queue(), ^{
         if(LCJITRequestRunning) {
-            if(completion) completion(nil);   // already on its way
+            if(completion) completion(@"JIT is already being turned on. Wait a few seconds; if nothing happens, close the app and try again.");
             return;
         }
         LCJITRequestRunning = YES;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSMutableArray<NSString *> *log = [NSMutableArray array];
             BOOL dataOff = dataIsOff;
-            NSString *error = LCJITPerformRequest(pid, script, canRunShortcuts, &dataOff);
+            NSString *error = LCJITPerformRequest(pid, script, canRunShortcuts, &dataOff, log);
             if(dataOff) {
                 if(canRunShortcuts) {
-                    LCJITRunShortcut(LCJITShortcutName(@"LCCellularJITOnShortcutName", @"TurnOnData"));
+                    NSString *onName = LCJITShortcutName(@"LCCellularJITOnShortcutName", @"TurnOnData");
+                    JLOG(log, @"Turning mobile data back on with \"%@\": %@", onName, LCJITRunShortcut(onName) ? @"done" : @"failed");
                 } else {
+                    JLOG(log, @"Mobile data will be turned back on once the app is open.");
                     LCJITRestoreDataWhenActive();
                 }
+            }
+            JLOG(log, @"Result: %@", error ?: @"JIT enabled");
+            NSString *savedPath = [LCSharedUtils saveJITLog:log succeeded:error == nil];
+            if(error && savedPath) {
+                error = [error stringByAppendingString:@"\n\nA log was saved in LiveContainer → Settings → JIT → JIT Logs."];
             }
             dispatch_async(dispatch_get_main_queue(), ^{
                 LCJITHelperExtension = nil;
@@ -742,6 +771,59 @@ static NSString *LCJITPerformRequest(pid_t pid, NSString *script, BOOL canRunSho
             });
         });
     });
+}
+
++ (NSString *)jitLogsDirectory {
+    const char *home = getenv("LC_HOME_PATH");
+    NSString *lcHome = home ? @(home) : NSHomeDirectory();
+    return [lcHome stringByAppendingPathComponent:@"Documents/JIT Logs"];
+}
+
++ (NSString *)jitLogTimestamp {
+    static NSDateFormatter *formatter;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        formatter = [NSDateFormatter new];
+        formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        formatter.dateFormat = @"HH:mm:ss.SSS";
+    });
+    @synchronized(formatter) {
+        return [formatter stringFromDate:NSDate.date];
+    }
+}
+
++ (NSString *)saveJITLog:(NSArray<NSString *> *)lines succeeded:(BOOL)succeeded {
+    NSInteger mode = [NSUserDefaults.lcSharedDefaults integerForKey:@"LCJITLogMode"];
+    if(mode == 2 || (mode == 0 && succeeded)) return nil;
+
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *dir = [self jitLogsDirectory];
+    if(![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) return nil;
+
+    NSDateFormatter *nameFormatter = [NSDateFormatter new];
+    nameFormatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    nameFormatter.dateFormat = @"yyyyMMdd_HHmmss";
+    NSString *name = [NSString stringWithFormat:@"jit_%@_%@.log", [nameFormatter stringFromDate:NSDate.date], succeeded ? @"ok" : @"failed"];
+    NSString *path = [dir stringByAppendingPathComponent:name];
+
+    NSBundle *lcBundle = NSUserDefaults.lcMainBundle ?: NSBundle.mainBundle;
+    NSMutableString *text = [NSMutableString string];
+    [text appendFormat:@"Built-in StikJIT log (%@)\n", succeeded ? @"JIT enabled" : @"JIT NOT enabled"];
+    [text appendFormat:@"Date: %@\n", NSDate.date];
+    [text appendFormat:@"App: %@\n", NSBundle.mainBundle.bundleIdentifier ?: @"?"];
+    [text appendFormat:@"LiveContainer: %@ %@\n", lcBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"?", lcBundle.infoDictionary[@"LCVersionInfo"] ?: @""];
+    [text appendFormat:@"iOS: %@\n\n", NSProcessInfo.processInfo.operatingSystemVersionString];
+    [text appendString:[lines componentsJoinedByString:@"\n"]];
+    [text appendString:@"\n"];
+    if(![text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]) return nil;
+
+    // keep the 30 newest logs
+    NSArray *files = [[fm contentsOfDirectoryAtPath:dir error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self BEGINSWITH 'jit_' AND self ENDSWITH '.log'"]];
+    files = [files sortedArrayUsingSelector:@selector(compare:)];
+    for(NSInteger i = 0; i + 30 < (NSInteger)files.count; i++) {
+        [fm removeItemAtPath:[dir stringByAppendingPathComponent:files[i]] error:nil];
+    }
+    return path;
 }
 
 + (NSString *)waitForBuiltInJITOnLaunch {

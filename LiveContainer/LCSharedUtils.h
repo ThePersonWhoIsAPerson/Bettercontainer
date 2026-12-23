@@ -31,4 +31,10 @@
 // Called before the guest app's code runs when it was launched with JIT
 // (not in multitask). Waits up to 60 s for JIT; returns an error or nil.
 + (NSString *)waitForBuiltInJITOnLaunch;
+// JIT logs, shown in LiveContainer → Settings → JIT → JIT Logs.
+// LCJITLogMode (shared defaults): 0 = failures only (default), 1 = every attempt, 2 = off.
++ (NSString *)jitLogsDirectory;
++ (NSString *)jitLogTimestamp;
+// Saves a log for one JIT attempt if LCJITLogMode allows it. Returns the file path or nil.
++ (NSString *)saveJITLog:(NSArray<NSString *> *)lines succeeded:(BOOL)succeeded;
 @end

@@ -66,6 +66,7 @@ struct LCSettingsView: View {
     @State private var builtInJITStatus = ""
     @State private var builtInJITPreparing = false
     @AppStorage("LCCellularJITShortcutEnabled", store: LCUtils.appGroupUserDefault) var cellularJITShortcutEnabled = true
+    @AppStorage("LCJITLogMode", store: LCUtils.appGroupUserDefault) var jitLogMode = 0
     @AppStorage("LCCellularJITOffShortcutName", store: LCUtils.appGroupUserDefault) var cellularJITOffShortcutName = LCBuiltInJIT.defaultCellularOffShortcutName
     @AppStorage("LCCellularJITOnShortcutName", store: LCUtils.appGroupUserDefault) var cellularJITOnShortcutName = LCBuiltInJIT.defaultCellularOnShortcutName
     @State private var cellularJITHelpShown = false
@@ -803,6 +804,18 @@ extension LCSettingsView {
         }
         Toggle(isOn: $builtInJITForceScript) {
             Text("Force JIT Script")
+        }
+        Picker(selection: $jitLogMode) {
+            Text("Only when JIT fails").tag(0)
+            Text("Every attempt").tag(1)
+            Text("Off").tag(2)
+        } label: {
+            Text("Save JIT logs")
+        }
+        NavigationLink {
+            LCJITLogsView()
+        } label: {
+            Text("JIT Logs")
         }
         Toggle(isOn: $cellularJITShortcutEnabled) {
             Text("Cellular: use SideStore's data shortcuts")
