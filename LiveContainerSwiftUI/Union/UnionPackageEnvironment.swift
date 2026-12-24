@@ -333,6 +333,7 @@ struct UnionTweakInstallResult {
     var frameworks: [String] = []
     var warnings: [String] = []       // arch / dependency problems that may stop it loading
     var dependencyNotes: [String] = []
+    var bundledLibraries: [String] = []   // runtime libs auto-fetched into the folder
     var signerAvailable = false
 }
 
@@ -439,6 +440,29 @@ enum UnionDebTweakInstaller {
                 DataManager.shared.model.tweakFolderNames.append(finalName)
             }
         }
+        return result
+    }
+
+    /// install(fromDeb:) plus a best-effort fetch of the tweak's linked runtime
+    /// libraries into its folder, so @rpath-linked deps resolve at load. The heavy
+    /// extraction runs off the main actor; the library fetch is async (network).
+    static func installResolvingDependencies(fromDeb url: URL) async throws -> UnionTweakInstallResult {
+        var result = try await Task.detached(priority: .userInitiated) {
+            try UnionDebTweakInstaller.install(fromDeb: url)
+        }.value
+
+        let folder = LCPath.tweakPath.appendingPathComponent(result.folderName)
+        let bundled = await UnionPackageManager.bundleLibraries(intoTweakFolder: folder)
+        guard !bundled.isEmpty else { return result }
+
+        result.bundledLibraries = bundled
+        // Drop dependency notes and arch/load warnings whose library we just bundled.
+        let names = bundled.map { ($0 as NSString).deletingPathExtension.lowercased() }
+        func mentionsBundled(_ s: String) -> Bool {
+            let low = s.lowercased()
+            return names.contains { low.contains($0) }
+        }
+        result.dependencyNotes.removeAll(where: mentionsBundled)
         return result
     }
 }
@@ -709,25 +733,22 @@ struct UnionPackagesView: View {
     private func addGuestTweak(_ item: UnionPackageAssessment) {
         busy = true; error = nil; notice = nil
         let src = item.sourceURL
-        DispatchQueue.global(qos: .userInitiated).async {
+        Task {
             do {
-                let r = try UnionDebTweakInstaller.install(fromDeb: src)
+                let r = try await UnionDebTweakInstaller.installResolvingDependencies(fromDeb: src)
                 let libs = r.dylibs + r.frameworks
                 var msg = "Added tweak folder “\(r.folderName)”"
                 if !libs.isEmpty { msg += " with \(libs.joined(separator: ", "))" }
-                msg += ".\n\nAssign it: open an app you run in Union → its settings → Tweak folder → “\(r.folderName)”. TweakLoader injects it when that app launches — watch for a “Loaded tweak” log line, or a failure alert inside the app. (Copying is not loading; the app confirms the load at launch.)"
-                if !r.signerAvailable { /* already in warnings */ }
+                msg += "."
+                if !r.bundledLibraries.isEmpty { msg += "\n\nFetched dependencies: \(r.bundledLibraries.joined(separator: ", "))." }
+                msg += "\n\nAssign it: open an app you run in Union → its settings → Tweak folder → “\(r.folderName)”. TweakLoader injects it when that app launches — watch for a “Loaded tweak” log line, or a failure alert inside the app. (Copying is not loading; the app confirms the load at launch.)"
                 if !r.warnings.isEmpty { msg += "\n\n⚠︎ " + r.warnings.joined(separator: "\n⚠︎ ") }
                 if !r.dependencyNotes.isEmpty { msg += "\n\n" + r.dependencyNotes.joined(separator: "\n") }
-                DispatchQueue.main.async {
-                    notice = msg
-                    busy = false
-                }
+                notice = msg
+                busy = false
             } catch {
-                DispatchQueue.main.async {
-                    self.error = error.localizedDescription
-                    busy = false
-                }
+                self.error = error.localizedDescription
+                busy = false
             }
         }
     }

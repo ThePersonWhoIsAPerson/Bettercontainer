@@ -1254,21 +1254,19 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         }
         if scoped { url.stopAccessingSecurityScopedResource() }
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        Task {
             var ok: UnionTweakInstallResult? = nil
             var failMsg: String? = nil
-            do { ok = try UnionDebTweakInstaller.install(fromDeb: tmp) }
+            do { ok = try await UnionDebTweakInstaller.installResolvingDependencies(fromDeb: tmp) }
             catch { failMsg = error.localizedDescription }
             try? FileManager.default.removeItem(at: tmp)
-            DispatchQueue.main.async {
-                if let failMsg {
-                    self.errorInfo = failMsg
-                    self.errorShow = true
-                    return
-                }
-                guard let r = ok else { return }
-                self.offerTweakAssignment(r)
+            if let failMsg {
+                errorInfo = failMsg
+                errorShow = true
+                return
             }
+            guard let r = ok else { return }
+            offerTweakAssignment(r)
         }
     }
 
@@ -1277,6 +1275,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         let libs = r.dylibs + r.frameworks
         var summary = "Added tweak folder “\(r.folderName)”"
         if !libs.isEmpty { summary += " (\(libs.joined(separator: ", ")))" }
+        if !r.bundledLibraries.isEmpty { summary += "\n\nFetched dependencies: \(r.bundledLibraries.joined(separator: ", "))" }
         if !r.warnings.isEmpty { summary += "\n\n⚠︎ " + r.warnings.joined(separator: "\n⚠︎ ") }
         if !r.dependencyNotes.isEmpty { summary += "\n\n" + r.dependencyNotes.joined(separator: "\n") }
 

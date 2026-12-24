@@ -357,4 +357,68 @@ enum UnionPackageManager {
         }
         return bundled
     }
+
+    /// Like bundleLibraries(intoPayload:), but for a guest-tweak folder under
+    /// LCPath.tweakPath. Reads the tweak's own Mach-O binaries, downloads the
+    /// runtime libraries they link (and transitive deps) from the hosted manifest,
+    /// and drops each into the SAME folder — where TweakLoader's @loader_path rpath
+    /// resolves @rpath/-linked deps. Best-effort; never throws. Returns what was
+    /// bundled. Deps that aren't in the manifest (or are linked by absolute path)
+    /// still won't resolve — the caller keeps a note for those.
+    @discardableResult
+    static func bundleLibraries(intoTweakFolder folder: URL, log: ((String) -> Void)? = nil) async -> [String] {
+        let fm = FileManager.default
+        guard let manifest = await loadManifest() else {
+            log?("Library manifest unavailable (offline?). Skipping dependency fetch.")
+            return []
+        }
+
+        // Everything already in the folder counts as present (the tweak's own
+        // dylibs/frameworks), and each Mach-O there seeds the dependency search.
+        var present = Set<String>()
+        var seeds: [String] = []
+        if let en = fm.enumerator(at: folder, includingPropertiesForKeys: [.isRegularFileKey]) {
+            for case let u as URL in en {
+                let isFile = (try? u.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile ?? false
+                if !isFile { continue }
+                present.insert(u.lastPathComponent)
+                let ext = u.pathExtension.lowercased()
+                let inFramework = u.deletingLastPathComponent().pathExtension.lowercased() == "framework"
+                if ext == "dylib" || (ext.isEmpty && inFramework) {
+                    if let data = try? Data(contentsOf: u) {
+                        seeds.append(contentsOf: nonSystemDylibBasenames([UInt8](data)))
+                    }
+                }
+            }
+        }
+
+        var bundled: [String] = []
+        var work = seeds
+        var processed = Set<String>()
+        while let base = work.first {
+            work.removeFirst()
+            if processed.contains(base) { continue }
+            processed.insert(base)
+            if present.contains(base) { continue }
+            guard let entry = manifest.libraries[base], let url = URL(string: entry.url) else { continue }
+            guard let bytes = await fetchBytes(url) else { log?("Couldn't download \(base)."); continue }
+            if let want = entry.sha256, sha256Hex(bytes) != want {
+                log?("Checksum mismatch for \(base); skipping.")
+                continue
+            }
+            let dest = folder.appendingPathComponent(base)
+            do {
+                try Data(bytes).write(to: dest)
+                // Give the fetched lib the same rpath so its own @rpath deps resolve.
+                LCParseMachO((dest.path as NSString).utf8String, false) { p, h, _, _, _ in LCPatchAddRPath(p, h) }
+                present.insert(base)
+                bundled.append(base)
+                log?("Bundled \(base).")
+                for dep in nonSystemDylibBasenames(bytes) where !processed.contains(dep) { work.append(dep) }
+            } catch {
+                log?("Couldn't write \(base): \(error.localizedDescription)")
+            }
+        }
+        return bundled
+    }
 }
