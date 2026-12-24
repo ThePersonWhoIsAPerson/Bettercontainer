@@ -184,7 +184,12 @@ final class UnionInstallRequests: ObservableObject {
                 let url = try await Self.resolve(request.source)
                 let model = DataManager.shared.model
                 model.selectedTab = .apps
-                if onHomeScreen {
+                // A .deb (e.g. handed over from Sileo's "GET") is installed through
+                // the Package Inspector / installer, which knows how to extract and
+                // bundle it — the Home-Screen signer only understands an .ipa — so a
+                // .deb always takes the in-Union path whichever button was tapped.
+                let isDeb = url.isFileURL && url.pathExtension.lowercased() == "deb"
+                if onHomeScreen && !isDeb {
                     UnionHomeScreen.shared.install(from: url)
                 } else {
                     var link = URLComponents()

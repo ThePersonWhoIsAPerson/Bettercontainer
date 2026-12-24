@@ -302,6 +302,10 @@ static void LCRunFileHelper(const char *name, char *const argv[]) {
     if(!ok) LCStandInLog("FAILED %s: %s", name, error.localizedDescription.UTF8String ?: "unexpected arguments");
 }
 
+// Defined below (needs LCSendInstallRequest): hands an apt/dpkg-downloaded .deb
+// to Union's own installer. Returns YES if a package was handed over.
+static BOOL LCHandlePackageInstall(char *const argv[]);
+
 static int LCFile_posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
                               const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]) {
     static const char *folders[] = { "/bin/", "/usr/bin/", "/var/jb/bin/", "/var/jb/usr/bin/" };
@@ -316,6 +320,29 @@ static int LCFile_posix_spawn(pid_t *pid, const char *path, const posix_spawn_fi
             // caller's status at 0, and its output pipes reach end of file.
             if(pid) *pid = INT_MAX - 1;
             return 0;
+        }
+    }
+    // Sileo and other apt front-ends shell out to apt-get/dpkg to install a
+    // package. There is none here (real installing needs root + dpkg), so the
+    // spawn would fail with "An unknown error occurred … /usr/bin/apt-get".
+    // Instead, when it asks to *install*, hand the .deb it just downloaded to
+    // Union's own installer, then report success so the front-end moves on.
+    if(path) {
+        const char *base = strrchr(path, '/');
+        base = base ? base + 1 : path;
+        BOOL isApt = (!strcmp(base, "apt-get") || !strcmp(base, "apt"));
+        BOOL isDpkg = !strcmp(base, "dpkg");
+        if(isApt || isDpkg) {
+            BOOL isInstall = NO;
+            for(int i = 0; argv && argv[i]; i++) {
+                if(isApt && !strcmp(argv[i], "install")) { isInstall = YES; break; }
+                if(isDpkg && (!strcmp(argv[i], "-i") || !strcmp(argv[i], "--install"))) { isInstall = YES; break; }
+            }
+            if(isInstall) {
+                @autoreleasepool { LCHandlePackageInstall(argv); }
+                if(pid) *pid = INT_MAX - 1;   // report success; Union now handles it
+                return 0;
+            }
         }
     }
     return posix_spawn(pid, path, actions, attributes, argv, envp);
@@ -750,6 +777,60 @@ static BOOL LCInstallFile(NSString *path) {
 static BOOL LCInstallObject(id package) {
     if([package isKindOfClass:NSURL.class]) package = [package isFileURL] ? [package path] : nil;
     return [package isKindOfClass:NSString.class] && LCInstallFile(package);
+}
+
+// Sileo/apt downloaded a .deb and asked apt-get/dpkg to install it. There is no
+// apt-get here, so hand the package to Union's own installer instead. Prefers an
+// explicit .deb path in the command (dpkg -i); otherwise takes the largest .deb
+// apt just downloaded into the fake-root archives — that's the app package; its
+// small dependency debs are libraries Union bundles on its own. Union then asks
+// before installing, and an app .deb installs while a tweak/CLI .deb shows the
+// inspector (no install) since it would need a jailbreak to do anything.
+static BOOL LCHandlePackageInstall(char *const argv[]) {
+    if(!NSUserDefaults.lcAppGroupPath) { LCStandInLog("apt install: no app group, can't hand over"); return NO; }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *best = nil;
+    unsigned long long bestSize = 0;
+
+    // 1) an explicit .deb argument (dpkg -i /path/to/x.deb)
+    for(int i = 0; argv && argv[i]; i++) {
+        NSString *arg = @(argv[i]);
+        if(![arg.pathExtension isEqualToString:@"deb"] || ![fm isReadableFileAtPath:arg]) continue;
+        unsigned long long sz = [[fm attributesOfItemAtPath:arg error:nil] fileSize];
+        if(sz >= bestSize) { bestSize = sz; best = arg; }
+    }
+
+    // 2) otherwise the freshly downloaded debs in apt's archives cache
+    if(!best && LCFakeRoot[0]) {
+        NSArray<NSString*> *dirs = @[
+            [@(LCFakeRoot) stringByAppendingPathComponent:@"var/cache/apt/archives"],
+            [@(LCFakeRoot) stringByAppendingPathComponent:@"var/jb/var/cache/apt/archives"],
+        ];
+        for(NSString *dir in dirs) {
+            for(NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil] ?: @[]) {
+                if(![name.pathExtension isEqualToString:@"deb"]) continue;
+                NSString *p = [dir stringByAppendingPathComponent:name];
+                unsigned long long sz = [[fm attributesOfItemAtPath:p error:nil] fileSize];
+                if(sz >= bestSize) { bestSize = sz; best = p; }
+            }
+        }
+    }
+
+    if(!best) { LCStandInLog("apt install: no downloaded .deb found to hand to Union"); return NO; }
+
+    // Copy into the shared inbox with a .deb extension so Union routes it to the
+    // package inspector/installer (the guest's own copy may be cleared by apt).
+    NSString *inbox = [NSUserDefaults.lcAppGroupPath stringByAppendingPathComponent:@"LiveContainer/UnionInstallInbox"];
+    [fm createDirectoryAtPath:inbox withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *copy = [inbox stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"deb"]];
+    NSError *err = nil;
+    if(![fm copyItemAtPath:best toPath:copy error:&err]) {
+        LCStandInLog("apt install: couldn't copy %s: %s", best.lastPathComponent.UTF8String, err.localizedDescription.UTF8String ?: "?");
+        return NO;
+    }
+    LCStandInLog("apt install: handing %s to Union's installer", best.lastPathComponent.UTF8String);
+    LCSendInstallRequest([NSURL fileURLWithPath:copy].absoluteString);
+    return YES;
 }
 
 static int LCMobileInstallationInstall(CFStringRef path, CFDictionaryRef options, void *callback, void *context) {
