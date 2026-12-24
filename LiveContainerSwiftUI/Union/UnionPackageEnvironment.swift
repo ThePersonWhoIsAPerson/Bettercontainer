@@ -219,6 +219,7 @@ enum UnionPackageInstaller {
     /// bundle and handing it to the same Home Screen installer. Throws for a .deb
     /// with no app bundle (tweak/library), which has no sideload install.
     /// Call on the main thread (Button actions already are).
+    @MainActor
     static func install(_ url: URL) throws {
         switch UnionPackageKind.of(url) {
         case .ipa:

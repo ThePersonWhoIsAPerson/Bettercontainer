@@ -59,6 +59,7 @@ enum UnionCertBackup {
 
     // MARK: - Build the backup contents
 
+    @MainActor
     static func makeBlob(includeApps: Bool) throws -> Blob {
         let store = UnionCertStore.shared
         var entries: [CertEntry] = []
@@ -105,6 +106,7 @@ enum UnionCertBackup {
         return salt
     }
 
+    @MainActor
     static func export(passphrase: String, includeApps: Bool) throws -> URL {
         let blob = try makeBlob(includeApps: includeApps)
         let plain = try JSONEncoder().encode(blob)
@@ -122,6 +124,7 @@ enum UnionCertBackup {
     }
 
     @discardableResult
+    @MainActor
     static func restore(from url: URL, passphrase: String) throws -> (certs: Int, apps: Int) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
@@ -163,7 +166,7 @@ struct UnionCertBackupSection: View {
     @ObservedObject private var store = UnionCertStore.shared
     @ObservedObject private var home = UnionHomeScreen.shared
 
-    private enum Mode: Int, Identifiable { case export, restore; var id: Int { rawValue } }
+    fileprivate enum Mode: Int, Identifiable { case export, restore; var id: Int { rawValue } }
     @State private var mode: Mode?
     @State private var pickingFile = false
     @State private var pendingImportURL: URL?
