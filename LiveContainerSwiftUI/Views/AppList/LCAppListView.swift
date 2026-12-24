@@ -297,8 +297,13 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         } message: {
             Text(errorInfo)
         }
-        .betterFileImporter(isPresented: $choosingIPA, types: [.ipa, .tipa], multiple: false, callback: { fileUrls in
-            Task { await startInstallApp(fileUrls[0]) }
+        .betterFileImporter(isPresented: $choosingIPA, types: [.ipa, .tipa, .deb], multiple: false, callback: { fileUrls in
+            let url = fileUrls[0]
+            if url.pathExtension.lowercased() == "deb" {
+                inspectDebPackage(url)
+            } else {
+                Task { await startInstallApp(url) }
+            }
         }, onDismiss: {
             choosingIPA = false
         })
@@ -1187,6 +1192,23 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
     func openNavigationView(view: AnyView) {
         navigateTo = view
         isNavigationActive = true
+    }
+
+    // A .deb isn't a runnable app, so route it to the Package Inspector instead
+    // of the app installer. Copy to tmp while the security scope is held.
+    func inspectDebPackage(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(url.lastPathComponent)
+        try? FileManager.default.removeItem(at: tmp)
+        do {
+            try FileManager.default.copyItem(at: url, to: tmp)
+        } catch {
+            errorInfo = "Couldn't read the package: \(error.localizedDescription)"
+            errorShow = true
+            return
+        }
+        openNavigationView(view: AnyView(UnionDebInspectorView(preloadURL: tmp)))
     }
     
     func promptForGeneratedIconStyle() async -> GeneratedIconStyle? {

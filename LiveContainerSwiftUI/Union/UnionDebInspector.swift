@@ -377,12 +377,14 @@ enum UnionDebInspector {
 // MARK: - View
 
 struct UnionDebInspectorView: View {
+    var preloadURL: URL? = nil
     @State private var picking = false
     @State private var info: UnionDebInfo?
     @State private var ipaInfo: UnionIPAInfo?
     @State private var error: String?
     @State private var sourceURL: URL?
     @State private var extractedPath: String?
+    @State private var didPreload = false
 
     var body: some View {
         List {
@@ -542,26 +544,36 @@ struct UnionDebInspectorView: View {
                                             UTType(filenameExtension: "tipa") ?? .data,
                                             .data],
                       allowsMultipleSelection: false) { result in
-            error = nil; info = nil; ipaInfo = nil; extractedPath = nil
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                let ext = url.pathExtension.lowercased()
-                do {
-                    sourceURL = url
-                    if ext == "ipa" || ext == "tipa" {
-                        ipaInfo = try UnionIPAInspector.inspect(url: url)
-                    } else {
-                        info = try UnionDebInspector.inspect(url: url)
-                    }
-                } catch {
-                    self.error = (error as NSError).localizedDescription
-                }
+                inspect(url)
             case .failure(let e):
                 self.error = e.localizedDescription
             }
+        }
+        .onAppear {
+            if let u = preloadURL, !didPreload {
+                didPreload = true
+                inspect(u)
+            }
+        }
+    }
+
+    private func inspect(_ url: URL) {
+        error = nil; info = nil; ipaInfo = nil; extractedPath = nil
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let ext = url.pathExtension.lowercased()
+        do {
+            sourceURL = url
+            if ext == "ipa" || ext == "tipa" {
+                ipaInfo = try UnionIPAInspector.inspect(url: url)
+            } else {
+                info = try UnionDebInspector.inspect(url: url)
+            }
+        } catch {
+            self.error = (error as NSError).localizedDescription
         }
     }
 
