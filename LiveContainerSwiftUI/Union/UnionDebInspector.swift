@@ -44,6 +44,7 @@ struct UnionDebInfo {
     var dataDecoded: Bool = false
     var verdict: String = ""
     var verdictStatus: UnionCapabilityStatus = .info
+    var appBundleName: String? = nil   // e.g. "Sileo.app" if the deb packages an app
 
     var name: String { control["Package"] ?? "(unknown)" }
     var version: String { control["Version"] ?? "?" }
@@ -166,6 +167,7 @@ enum UnionDebInspector {
     private static func parseTar(_ bytes: [UInt8]) -> [TarEntry] {
         var entries: [TarEntry] = []
         var idx = 0
+        var pendingLongName: String? = nil
         while idx + 512 <= bytes.count {
             let block = Array(bytes[idx..<idx+512])
             if block.allSatisfy({ $0 == 0 }) { break } // end of archive
@@ -174,16 +176,30 @@ enum UnionDebInspector {
                 let trimmed = slice.prefix { $0 != 0 }
                 return String(bytes: trimmed, encoding: .utf8) ?? ""
             }
-            let name = str(0, 100)
             let sizeOctal = str(124, 12).trimmingCharacters(in: .whitespaces)
             let size = Int(sizeOctal, radix: 8) ?? 0
             let typeflag = block[156]
-            let isFile = (typeflag == 0x30 || typeflag == 0) // '0' or NUL = regular file
             let dataStart = idx + 512
+            let blocks = (size + 511) / 512
+
+            // GNU long name (./@LongLink, typeflag 'L'): the data is the real
+            // name of the NEXT entry. Needed or long nib paths get truncated.
+            if typeflag == 0x4C {
+                let end = min(dataStart + size, bytes.count)
+                if dataStart < end {
+                    let raw = bytes[dataStart..<end].prefix { $0 != 0 }
+                    pendingLongName = String(bytes: raw, encoding: .utf8)
+                }
+                idx = dataStart + blocks * 512
+                continue
+            }
+
+            let name = pendingLongName ?? str(0, 100)
+            pendingLongName = nil
+            let isFile = (typeflag == 0x30 || typeflag == 0) // '0' or NUL = regular file
             if !name.isEmpty {
                 entries.append(TarEntry(name: name, size: size, isFile: isFile, offset: dataStart))
             }
-            let blocks = (size + 511) / 512
             idx = dataStart + blocks * 512
         }
         return entries
@@ -273,8 +289,65 @@ enum UnionDebInspector {
         info.jailbreakDeps = jailbreakTokens.filter { haystack.contains($0) }
             .map { $0 }.reduce(into: [String]()) { acc, t in if !acc.contains(t) { acc.append(t) } }
 
+        // Detect a packaged app bundle (e.g. /Applications/Sileo.app) so we can
+        // offer to install it in Union.
+        if let appPath = info.payloadPaths.first(where: { $0.contains("/Applications/") && $0.contains(".app/") }),
+           let r = appPath.range(of: ".app/") {
+            let upToApp = String(appPath[..<r.lowerBound]) + ".app"   // ".../X.app"
+            info.appBundleName = (upToApp as NSString).lastPathComponent  // "X.app"
+        }
+
         computeVerdict(&info)
         return info
+    }
+
+    /// Extract the packaged .app from a .deb and repackage it as an .ipa that
+    /// Union's normal installer can sign and install. Userspace only.
+    static func buildIPA(fromDeb url: URL) throws -> URL {
+        let data = try Data(contentsOf: url)
+        let members = try parseAr([UInt8](data))
+        guard let dataMember = members.first(where: { $0.name.hasPrefix("data.tar") }),
+              let tar = decompress(dataMember.data, compressionLabel(dataMember.name)) else {
+            throw UnionDebError.noControl
+        }
+        let entries = parseTar(tar)
+        // find the ".../Applications/X.app/" prefix
+        guard let anyAppPath = entries.map({ normalizePath($0.name) }).first(where: { $0.contains("/Applications/") && $0.contains(".app/") }),
+              let r = anyAppPath.range(of: ".app/") else {
+            throw NSError(domain: "Union", code: 10, userInfo: [NSLocalizedDescriptionKey: "This package contains no app bundle to install."])
+        }
+        let appDirPrefix = String(anyAppPath[..<r.upperBound])        // "/.../Applications/X.app/"
+        let appName = (String(appDirPrefix.dropLast()) as NSString).lastPathComponent  // "X.app"
+
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("debinstall-\(UUID().uuidString)")
+        let payload = work.appendingPathComponent("Payload", isDirectory: true)
+        let appRoot = payload.appendingPathComponent(appName, isDirectory: true)
+        try? fm.removeItem(at: work)
+        try fm.createDirectory(at: appRoot, withIntermediateDirectories: true)
+
+        for e in entries where e.isFile {
+            let p = normalizePath(e.name)
+            guard let rr = p.range(of: appDirPrefix) else { continue }
+            let rel = String(p[rr.upperBound...])
+            if rel.isEmpty { continue }
+            let dest = appRoot.appendingPathComponent(rel)
+            guard dest.standardizedFileURL.path.hasPrefix(appRoot.standardizedFileURL.path) else { continue }
+            try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let slice = Data(tar[e.offset..<min(e.offset + e.size, tar.count)])
+            try? slice.write(to: dest)
+        }
+
+        // Zip Payload/ into an .ipa using the same archiver Union uses elsewhere.
+        _ = dlopen("/System/Library/PrivateFrameworks/PassKitCore.framework/PassKitCore", RTLD_GLOBAL)
+        guard let zipData = PKZipArchiver().zippedData(for: work) else {
+            throw NSError(domain: "Union", code: 11, userInfo: [NSLocalizedDescriptionKey: "Couldn't repackage the app bundle."])
+        }
+        let ipa = fm.temporaryDirectory.appendingPathComponent("\(appName).ipa")
+        try? fm.removeItem(at: ipa)
+        try zipData.write(to: ipa)
+        try? fm.removeItem(at: work)
+        return ipa
     }
 
     private static func normalizePath(_ raw: String) -> String {
@@ -378,6 +451,8 @@ enum UnionDebInspector {
 
 struct UnionDebInspectorView: View {
     var preloadURL: URL? = nil
+    var onInstallIPA: ((URL) -> Void)? = nil
+    @State private var installing = false
     @State private var picking = false
     @State private var info: UnionDebInfo?
     @State private var ipaInfo: UnionIPAInfo?
@@ -478,6 +553,29 @@ struct UnionDebInspectorView: View {
                     if !info.jailbreakDeps.isEmpty {
                         Text("Jailbreak frameworks: " + info.jailbreakDeps.joined(separator: ", "))
                             .font(.caption).foregroundStyle(.orange)
+                    }
+                }
+
+                if let appName = info.appBundleName, let onInstall = onInstallIPA {
+                    Section {
+                        Button {
+                            guard let src = sourceURL else { return }
+                            installing = true
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                do {
+                                    let ipa = try UnionDebInspector.buildIPA(fromDeb: src)
+                                    DispatchQueue.main.async { installing = false; onInstall(ipa) }
+                                } catch {
+                                    DispatchQueue.main.async { installing = false; self.error = (error as NSError).localizedDescription }
+                                }
+                            }
+                        } label: {
+                            Label(installing ? "Preparing \(appName)…" : "Install \(appName) in Union",
+                                  systemImage: "square.and.arrow.down.on.square")
+                        }
+                        .disabled(installing)
+                    } footer: {
+                        Text("Extracts the app bundle and installs it like a sideloaded app (re-signed with your certificate). Any jailbreak/root features it has still won't work — only what runs in the normal sandbox.")
                     }
                 }
 

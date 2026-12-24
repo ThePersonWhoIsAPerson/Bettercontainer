@@ -1208,7 +1208,9 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             errorShow = true
             return
         }
-        openNavigationView(view: AnyView(UnionDebInspectorView(preloadURL: tmp)))
+        openNavigationView(view: AnyView(UnionDebInspectorView(preloadURL: tmp, onInstallIPA: { ipaURL in
+            Task { await startInstallApp(ipaURL) }
+        })))
     }
     
     func promptForGeneratedIconStyle() async -> GeneratedIconStyle? {
