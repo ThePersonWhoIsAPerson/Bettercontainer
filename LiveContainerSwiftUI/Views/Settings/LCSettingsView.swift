@@ -155,6 +155,8 @@ struct LCSettingsView: View {
                                 subtitle: "Live device readings (supported APIs)") { UnionSystemInfoView() }
                     settingsRow("Capability Scanner", icon: "antenna.radiowaves.left.and.right", color: .blue,
                                 subtitle: "Probe what the sandbox allows") { UnionCapabilityScannerView() }
+                    settingsRow("Package Inspector", icon: "shippingbox.fill", color: .brown,
+                                subtitle: "Inspect .deb packages (no install)") { UnionDebInspectorView() }
                     settingsRow("About Union", icon: "info.circle.fill", color: .indigo, subtitle: nil) { aboutPage }
                     if sharedModel.developerMode {
                         settingsRow("Developer", icon: "hammer.fill", color: .red, subtitle: "Debug options") { developerPage }

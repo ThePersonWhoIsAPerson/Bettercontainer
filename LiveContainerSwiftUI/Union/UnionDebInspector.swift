@@ -1,0 +1,472 @@
+//
+//  UnionDebInspector.swift
+//  LiveContainerSwiftUI
+//
+//  Static inspector + safe userspace extractor for Debian (.deb) packages.
+//
+//  What it DOES (all within Union's sandbox, no privilege):
+//    - Parses the `ar` container and the control/data tar members.
+//    - Reads DEBIAN/control metadata (name, version, arch, deps, description).
+//    - LISTS maintainer scripts (preinst/postinst/prerm/postrm) WITHOUT running
+//      any of them.
+//    - Detects dependencies on jailbreak injection frameworks (ElleKit,
+//      Substrate, Substitute, libhooker, PreferenceLoader, Cephei, …).
+//    - Lists the payload and the filesystem locations the package targets.
+//    - Gives an honest verdict on what, if anything, can run inside Union.
+//    - Optionally extracts the USERSPACE payload into Union-managed storage
+//      (the app's own Documents) — never to system paths.
+//
+//  What it does NOT do (and cannot, from a sandboxed app):
+//    - Execute maintainer scripts.
+//    - Install tweaks system-wide or inject into other processes.
+//    - Grant or forge entitlements. A tweak that needs a jailbreak still needs
+//      a jailbreak; this only tells you that, truthfully.
+//
+//  Decompression: gzip (the usual dpkg default) is supported via Apple's
+//  Compression framework. xz / zstd members are detected and reported but not
+//  decompressed in this version.
+//
+
+import SwiftUI
+import Foundation
+import Compression
+import UniformTypeIdentifiers
+
+struct UnionDebInfo {
+    var control: [String: String] = [:]
+    var scripts: [(name: String, size: Int)] = []     // listed, never executed
+    var payloadPaths: [String] = []
+    var targetDirs: [String] = []
+    var jailbreakDeps: [String] = []
+    var controlCompression: String = "?"
+    var dataCompression: String = "?"
+    var dataDecoded: Bool = false
+    var verdict: String = ""
+    var verdictStatus: UnionCapabilityStatus = .info
+
+    var name: String { control["Package"] ?? "(unknown)" }
+    var version: String { control["Version"] ?? "?" }
+    var architecture: String { control["Architecture"] ?? "?" }
+}
+
+enum UnionDebError: LocalizedError {
+    case notAnArchive
+    case truncated
+    case noControl
+    var errorDescription: String? {
+        switch self {
+        case .notAnArchive: return "Not a Debian package (missing \"!<arch>\" header)."
+        case .truncated: return "The file ended unexpectedly while parsing."
+        case .noControl: return "No readable control.tar member found."
+        }
+    }
+}
+
+enum UnionDebInspector {
+
+    // Known jailbreak / injection-framework tokens (lowercased).
+    static let jailbreakTokens: [String] = [
+        "mobilesubstrate", "cydiasubstrate", "com.ex.substitute", "substitute",
+        "ellekit", "libhooker", "org.coolstar.libhooker", "preferenceloader",
+        "cephei", "rocketbootstrap", "substrate", "/library/mobilesubstrate",
+        "com.opa334.libroot", "roothide", "libsubstrate",
+    ]
+
+    // MARK: ar container
+
+    private struct ArMember { let name: String; let data: [UInt8] }
+
+    private static func parseAr(_ bytes: [UInt8]) throws -> [ArMember] {
+        let magic = Array("!<arch>\n".utf8)
+        guard bytes.count > magic.count, Array(bytes[0..<magic.count]) == magic else {
+            throw UnionDebError.notAnArchive
+        }
+        var idx = magic.count
+        var members: [ArMember] = []
+        while idx + 60 <= bytes.count {
+            let header = bytes[idx..<idx+60]
+            let hb = Array(header)
+            func field(_ lo: Int, _ hi: Int) -> String {
+                String(bytes: hb[lo..<hi], encoding: .ascii)?.trimmingCharacters(in: .whitespaces) ?? ""
+            }
+            let name = field(0, 16)
+            let sizeStr = field(48, 58)
+            guard let size = Int(sizeStr) else { break }
+            let start = idx + 60
+            guard start + size <= bytes.count else { throw UnionDebError.truncated }
+            members.append(ArMember(name: name, data: Array(bytes[start..<start+size])))
+            idx = start + size
+            if size % 2 == 1 { idx += 1 } // 2-byte alignment
+        }
+        return members
+    }
+
+    // MARK: gzip / deflate
+
+    private static func gunzip(_ bytes: [UInt8]) -> [UInt8]? {
+        guard bytes.count > 18, bytes[0] == 0x1f, bytes[1] == 0x8b, bytes[2] == 8 else { return nil }
+        let flg = bytes[3]
+        var idx = 10
+        if flg & 0x04 != 0 { // FEXTRA
+            guard idx + 2 <= bytes.count else { return nil }
+            let xlen = Int(bytes[idx]) | (Int(bytes[idx+1]) << 8)
+            idx += 2 + xlen
+        }
+        if flg & 0x08 != 0 { while idx < bytes.count && bytes[idx] != 0 { idx += 1 }; idx += 1 } // FNAME
+        if flg & 0x10 != 0 { while idx < bytes.count && bytes[idx] != 0 { idx += 1 }; idx += 1 } // FCOMMENT
+        if flg & 0x02 != 0 { idx += 2 } // FHCRC
+        guard idx < bytes.count - 8 else { return nil }
+        let deflate = Array(bytes[idx..<(bytes.count - 8)])
+        return rawInflate(deflate)
+    }
+
+    private static func rawInflate(_ input: [UInt8]) -> [UInt8]? {
+        var stream = compression_stream()
+        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+            return nil
+        }
+        defer { compression_stream_destroy(&stream) }
+        let bufSize = 1 << 16
+        let dst = UnsafeMutablePointer<UInt8>.allocate(capacity: bufSize)
+        defer { dst.deallocate() }
+        var output = [UInt8]()
+        return input.withUnsafeBufferPointer { src -> [UInt8]? in
+            stream.src_ptr = src.baseAddress!
+            stream.src_size = input.count
+            var status = COMPRESSION_STATUS_OK
+            repeat {
+                stream.dst_ptr = dst
+                stream.dst_size = bufSize
+                status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                switch status {
+                case COMPRESSION_STATUS_OK, COMPRESSION_STATUS_END:
+                    output.append(contentsOf: UnsafeBufferPointer(start: dst, count: bufSize - stream.dst_size))
+                default:
+                    return nil
+                }
+            } while status == COMPRESSION_STATUS_OK
+            return output
+        }
+    }
+
+    // MARK: tar
+
+    struct TarEntry { let name: String; let size: Int; let isFile: Bool; let offset: Int }
+
+    private static func parseTar(_ bytes: [UInt8]) -> [TarEntry] {
+        var entries: [TarEntry] = []
+        var idx = 0
+        while idx + 512 <= bytes.count {
+            let block = Array(bytes[idx..<idx+512])
+            if block.allSatisfy({ $0 == 0 }) { break } // end of archive
+            func str(_ lo: Int, _ len: Int) -> String {
+                let slice = block[lo..<min(lo+len, 512)]
+                let trimmed = slice.prefix { $0 != 0 }
+                return String(bytes: trimmed, encoding: .utf8) ?? ""
+            }
+            let name = str(0, 100)
+            let sizeOctal = str(124, 12).trimmingCharacters(in: .whitespaces)
+            let size = Int(sizeOctal, radix: 8) ?? 0
+            let typeflag = block[156]
+            let isFile = (typeflag == 0x30 || typeflag == 0) // '0' or NUL = regular file
+            let dataStart = idx + 512
+            if !name.isEmpty {
+                entries.append(TarEntry(name: name, size: size, isFile: isFile, offset: dataStart))
+            }
+            let blocks = (size + 511) / 512
+            idx = dataStart + blocks * 512
+        }
+        return entries
+    }
+
+    private static func compressionLabel(_ memberName: String) -> String {
+        let n = memberName.lowercased()
+        if n.hasSuffix(".tar.gz") || n.hasSuffix(".tgz") { return "gzip" }
+        if n.hasSuffix(".tar.xz") { return "xz" }
+        if n.hasSuffix(".tar.zst") { return "zstd" }
+        if n.hasSuffix(".tar.lzma") { return "lzma" }
+        if n.hasSuffix(".tar.bz2") { return "bzip2" }
+        if n.hasSuffix(".tar") { return "none" }
+        return "?"
+    }
+
+    // MARK: control parsing
+
+    private static func parseControl(_ text: String) -> [String: String] {
+        var out: [String: String] = [:]
+        var lastKey: String?
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine)
+            if line.first == " " || line.first == "\t" {
+                if let k = lastKey { out[k, default: ""] += "\n" + line.trimmingCharacters(in: .whitespaces) }
+                continue
+            }
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = String(line[..<colon]).trimmingCharacters(in: .whitespaces)
+            let value = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty { out[key] = value; lastKey = key }
+        }
+        return out
+    }
+
+    // MARK: public entry
+
+    static func inspect(url: URL) throws -> UnionDebInfo {
+        let data = try Data(contentsOf: url)
+        let bytes = [UInt8](data)
+        let members = try parseAr(bytes)
+
+        var info = UnionDebInfo()
+
+        // control member
+        guard let control = members.first(where: { $0.name.hasPrefix("control.tar") }) else {
+            throw UnionDebError.noControl
+        }
+        info.controlCompression = compressionLabel(control.name)
+        if info.controlCompression == "gzip", let tar = gunzip(control.data) {
+            let entries = parseTar(tar)
+            for e in entries {
+                let base = (e.name as NSString).lastPathComponent
+                if base == "control", e.isFile {
+                    let slice = Array(tar[e.offset..<min(e.offset + e.size, tar.count)])
+                    info.control = parseControl(String(bytes: slice, encoding: .utf8) ?? "")
+                }
+                if ["preinst", "postinst", "prerm", "postrm", "extrainst_"].contains(base), e.isFile {
+                    info.scripts.append((name: base, size: e.size))
+                }
+            }
+        }
+
+        // data member
+        if let dataMember = members.first(where: { $0.name.hasPrefix("data.tar") }) {
+            info.dataCompression = compressionLabel(dataMember.name)
+            if info.dataCompression == "gzip", let tar = gunzip(dataMember.data) {
+                info.dataDecoded = true
+                let entries = parseTar(tar)
+                info.payloadPaths = entries.map { normalizePath($0.name) }.filter { !$0.isEmpty }
+            }
+        }
+
+        // target dirs (first two path components of each payload path)
+        var dirs = Set<String>()
+        for p in info.payloadPaths {
+            let comps = p.split(separator: "/").map(String.init)
+            if comps.count >= 2 { dirs.insert("/" + comps[0...1].joined(separator: "/")) }
+            else if comps.count == 1 { dirs.insert("/" + comps[0]) }
+        }
+        info.targetDirs = dirs.sorted()
+
+        // jailbreak dependency detection
+        let haystack = ((info.control["Depends"] ?? "") + " "
+                        + (info.control["Pre-Depends"] ?? "") + " "
+                        + info.payloadPaths.joined(separator: " ")).lowercased()
+        info.jailbreakDeps = jailbreakTokens.filter { haystack.contains($0) }
+            .map { $0 }.reduce(into: [String]()) { acc, t in if !acc.contains(t) { acc.append(t) } }
+
+        computeVerdict(&info)
+        return info
+    }
+
+    private static func normalizePath(_ raw: String) -> String {
+        var p = raw
+        if p.hasPrefix("./") { p.removeFirst(2) }
+        if p.hasPrefix("/") { p.removeFirst() }
+        return "/" + p
+    }
+
+    private static func computeVerdict(_ info: inout UnionDebInfo) {
+        if !info.jailbreakDeps.isEmpty {
+            info.verdictStatus = .restricted
+            info.verdict = "Depends on a jailbreak injection framework (\(info.jailbreakDeps.joined(separator: ", "))). "
+                + "Its hooks need system-wide injection, which requires a jailbreak Union can't provide. "
+                + "Union only injects into apps running inside it, so the tweak would not affect system apps."
+            return
+        }
+        let paths = info.payloadPaths
+        let hasDylibTweak = paths.contains { $0.lowercased().contains("/library/mobilesubstrate/dynamiclibraries") }
+        let hasApp = paths.contains { $0.contains("/Applications/") && $0.contains(".app/") }
+        let hasBin = paths.contains { $0.hasPrefix("/usr/bin") || $0.hasPrefix("/usr/sbin") || $0.hasPrefix("/bin") }
+        let hasLib = paths.contains { ($0.hasPrefix("/usr/lib") || $0.contains(".dylib")) }
+
+        if hasDylibTweak {
+            info.verdictStatus = .restricted
+            info.verdict = "Contains a MobileSubstrate tweak dylib. Without an injection framework it won't load into system apps. "
+                + "It could in principle be loaded only into apps running inside Union (in-sandbox), not system-wide."
+        } else if hasApp {
+            info.verdictStatus = .info
+            info.verdict = "Packages an .app bundle. The app itself may be importable, but any TrollStore/jailbreak entitlements it carries will not be honored by iOS."
+        } else if hasBin {
+            info.verdictStatus = .info
+            info.verdict = "Contains command-line binaries. Union can't spawn other processes, so CLI tools can't be run directly, but the files can be extracted for inspection."
+        } else if hasLib {
+            info.verdictStatus = .supported
+            info.verdict = "Contains userspace libraries. These can be extracted into Union storage and a compatible library may be loadable in-process (the capability your scan confirmed)."
+        } else if info.dataDecoded {
+            info.verdictStatus = .supported
+            info.verdict = "Userspace files only. Extractable into Union-managed storage; nothing here needs a jailbreak."
+        } else {
+            info.verdictStatus = .info
+            info.verdict = "Payload uses \(info.dataCompression) compression, not decoded in this version — metadata shown above is still accurate."
+        }
+    }
+
+    // MARK: safe userspace extraction (into the app's own Documents only)
+
+    @discardableResult
+    static func extractUserspace(url: URL, info: UnionDebInfo) throws -> URL {
+        let data = try Data(contentsOf: url)
+        let members = try parseAr([UInt8](data))
+        guard let dataMember = members.first(where: { $0.name.hasPrefix("data.tar") }),
+              compressionLabel(dataMember.name) == "gzip",
+              let tar = gunzip(dataMember.data) else {
+            throw UnionDebError.noControl
+        }
+        let fm = FileManager.default
+        let root = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("UnionPackages", isDirectory: true)
+            .appendingPathComponent(info.name, isDirectory: true)
+            .appendingPathComponent("rootfs", isDirectory: true)
+        try? fm.removeItem(at: root)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        for e in parseTar(tar) where e.isFile {
+            let rel = normalizePath(e.name)
+            // Hard guarantee we never escape the sandbox root.
+            let dest = root.appendingPathComponent(rel)
+            guard dest.standardizedFileURL.path.hasPrefix(root.standardizedFileURL.path) else { continue }
+            try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let slice = Data(tar[e.offset..<min(e.offset + e.size, tar.count)])
+            try? slice.write(to: dest)
+        }
+        return root
+    }
+}
+
+// MARK: - View
+
+struct UnionDebInspectorView: View {
+    @State private var picking = false
+    @State private var info: UnionDebInfo?
+    @State private var error: String?
+    @State private var sourceURL: URL?
+    @State private var extractedPath: String?
+
+    var body: some View {
+        List {
+            Section {
+                Button {
+                    picking = true
+                } label: {
+                    Label("Choose a .deb package", systemImage: "shippingbox")
+                }
+            } footer: {
+                Text("Static inspection only. Maintainer scripts are listed but never run, nothing is installed to the system, and no entitlements are granted. Extraction, if you choose it, goes only into Union's own Documents.")
+            }
+
+            if let error {
+                Section("Error") { Text(error).foregroundStyle(.orange) }
+            }
+
+            if let info {
+                Section("Package") {
+                    row("Name", info.name)
+                    row("Version", info.version)
+                    row("Architecture", info.architecture)
+                    if let m = info.control["Maintainer"] { row("Maintainer", m) }
+                    if let d = info.control["Depends"] { row("Depends", d) }
+                    if let c = info.control["Conflicts"] { row("Conflicts", c) }
+                    if let r = info.control["Replaces"] { row("Replaces", r) }
+                    if let desc = info.control["Description"] {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Description").font(.caption).foregroundStyle(.secondary)
+                            Text(desc).font(.callout)
+                        }
+                    }
+                    row("control / data", "\(info.controlCompression) / \(info.dataCompression)")
+                }
+
+                Section("Verdict") {
+                    HStack(alignment: .top) {
+                        Image(systemName: info.verdictStatus.symbol).foregroundStyle(info.verdictStatus.color)
+                        Text(info.verdict).font(.callout)
+                    }
+                    if !info.jailbreakDeps.isEmpty {
+                        Text("Jailbreak frameworks: " + info.jailbreakDeps.joined(separator: ", "))
+                            .font(.caption).foregroundStyle(.orange)
+                    }
+                }
+
+                if !info.scripts.isEmpty {
+                    Section("Maintainer scripts (listed, NOT run)") {
+                        ForEach(info.scripts, id: \.name) { s in
+                            HStack { Text(s.name); Spacer(); Text("\(s.size) B").foregroundStyle(.secondary) }
+                                .font(.callout)
+                        }
+                    }
+                }
+
+                if !info.targetDirs.isEmpty {
+                    Section("Target locations") {
+                        ForEach(info.targetDirs, id: \.self) { Text($0).font(.system(size: 12).monospaced()) }
+                    }
+                }
+
+                if !info.payloadPaths.isEmpty {
+                    Section("Payload (\(info.payloadPaths.count) files)") {
+                        ForEach(info.payloadPaths.prefix(200), id: \.self) {
+                            Text($0).font(.system(size: 11).monospaced()).foregroundStyle(.secondary)
+                        }
+                        if info.payloadPaths.count > 200 {
+                            Text("… \(info.payloadPaths.count - 200) more").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                if info.dataDecoded, let url = sourceURL {
+                    Section {
+                        Button {
+                            do {
+                                let dest = try UnionDebInspector.extractUserspace(url: url, info: info)
+                                extractedPath = dest.path
+                            } catch { self.error = (error as NSError).localizedDescription }
+                        } label: {
+                            Label("Extract payload into Union storage", systemImage: "arrow.down.doc")
+                        }
+                        if let extractedPath {
+                            Text("Extracted to \(extractedPath)").font(.caption).foregroundStyle(.green)
+                        }
+                    } footer: {
+                        Text("Writes the package's files into Union's own Documents only (never system paths), and runs no scripts.")
+                    }
+                }
+            }
+        }
+        .navigationTitle("Package Inspector")
+        .navigationBarTitleDisplayMode(.inline)
+        .fileImporter(isPresented: $picking,
+                      allowedContentTypes: [UTType(filenameExtension: "deb") ?? .data, .data],
+                      allowsMultipleSelection: false) { result in
+            error = nil; info = nil; extractedPath = nil
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    sourceURL = url
+                    info = try UnionDebInspector.inspect(url: url)
+                } catch {
+                    self.error = (error as NSError).localizedDescription
+                }
+            case .failure(let e):
+                self.error = e.localizedDescription
+            }
+        }
+    }
+
+    private func row(_ k: String, _ v: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(k).font(.caption).foregroundStyle(.secondary)
+            Text(v).font(.callout).textSelection(.enabled)
+        }
+    }
+}
