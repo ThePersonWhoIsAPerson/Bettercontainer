@@ -158,7 +158,9 @@ struct LCSettingsView: View {
                                 subtitle: "Live device readings (supported APIs)") { UnionSystemInfoView() }
                     settingsRow("Capability Scanner", icon: "antenna.radiowaves.left.and.right", color: .blue,
                                 subtitle: "Probe what the sandbox allows") { UnionCapabilityScannerView() }
-                    settingsRow("Package Inspector", icon: "shippingbox.fill", color: .brown,
+                    settingsRow("Packages", icon: "shippingbox.fill", color: .brown,
+                                subtitle: "Install & manage .deb / .tipa / .ipa in one place") { UnionPackagesView() }
+                    settingsRow("Package Inspector", icon: "doc.text.magnifyingglass", color: .brown,
                                 subtitle: "Inspect .ipa / .tipa / .deb (no install)") { UnionDebInspectorView() }
                     settingsRow("Browse Packages", icon: "arrow.down.circle.fill", color: .green,
                                 subtitle: "Search repos, install packages + libraries") { UnionPackageBrowserView() }
