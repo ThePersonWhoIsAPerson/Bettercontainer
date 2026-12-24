@@ -900,6 +900,12 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         if installUrl.isFileURL {
             // install from local, we directly call local install method
             let fileExtension = installUrl.pathExtension.lowercased()
+            if fileExtension == "deb" {
+                // Route .deb to the Package Inspector / installer (used by the
+                // in-app package browser's deep-link handoff).
+                inspectDebPackage(installUrl)
+                return
+            }
             if fileExtension != "ipa" && fileExtension != "tipa" {
                 errorInfo = "lc.appList.urlFileIsNotIpaError".loc
                 errorShow = true
@@ -1222,6 +1228,13 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 navigateTo = nil
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 self.installprogressVisible = true
+                // Union: when the fake-jailbreak environment is on, pull the
+                // library dependencies this .deb links (e.g. libzstd) from the
+                // configured repos and bundle them into the app's Frameworks so
+                // dyld can resolve them. Best-effort; install proceeds regardless.
+                if LCUtils.appGroupUserDefault.object(forKey: "UnionFakeJailbreak") as? Bool ?? true {
+                    _ = await UnionPackageManager.bundleLibraries(intoPayload: payloadURL)
+                }
                 do {
                     try await installIpaFile(payloadURL, extractedPayload: payloadURL)
                 } catch {

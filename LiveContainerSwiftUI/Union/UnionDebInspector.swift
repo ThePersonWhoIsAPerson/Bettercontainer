@@ -362,6 +362,24 @@ enum UnionDebInspector {
         return payload
     }
 
+    /// Extract every regular file in a .deb's data.tar as [normalizedPath: Data].
+    /// Used by the package manager to pull .dylib dependencies out of library .debs.
+    static func extractDataFiles(fromDeb url: URL) throws -> [String: Data] {
+        let data = try Data(contentsOf: url)
+        let members = try parseAr([UInt8](data))
+        guard let dataMember = members.first(where: { $0.name.hasPrefix("data.tar") }),
+              let tar = decompress(dataMember.data, compressionLabel(dataMember.name)) else {
+            throw NSError(domain: "Union", code: 20, userInfo: [NSLocalizedDescriptionKey: "Couldn't decompress the package data."])
+        }
+        var out: [String: Data] = [:]
+        for e in parseTar(tar) where e.isFile {
+            let p = normalizePath(e.name)
+            if p.isEmpty { continue }
+            out[p] = Data(tar[e.offset..<min(e.offset + e.size, tar.count)])
+        }
+        return out
+    }
+
     private static func normalizePath(_ raw: String) -> String {
         var p = raw
         if p.hasPrefix("./") { p.removeFirst(2) }

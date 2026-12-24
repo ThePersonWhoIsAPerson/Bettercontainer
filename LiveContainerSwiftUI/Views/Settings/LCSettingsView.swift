@@ -158,6 +158,8 @@ struct LCSettingsView: View {
                                 subtitle: "Probe what the sandbox allows") { UnionCapabilityScannerView() }
                     settingsRow("Package Inspector", icon: "shippingbox.fill", color: .brown,
                                 subtitle: "Inspect .ipa / .tipa / .deb (no install)") { UnionDebInspectorView() }
+                    settingsRow("Browse Packages", icon: "arrow.down.circle.fill", color: .green,
+                                subtitle: "Search repos, install packages + libraries") { UnionPackageBrowserView() }
                     settingsRow("About Union", icon: "info.circle.fill", color: .indigo, subtitle: nil) { aboutPage }
                     if sharedModel.developerMode {
                         settingsRow("Developer", icon: "hammer.fill", color: .red, subtitle: "Debug options") { developerPage }
