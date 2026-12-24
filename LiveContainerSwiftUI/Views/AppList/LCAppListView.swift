@@ -604,7 +604,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         extract(path, destination, progress)
     }
     
-    func installIpaFile(_ url:URL) async throws {
+    func installIpaFile(_ url:URL, extractedPayload: URL? = nil) async throws {
         let fm = FileManager()
         
         let installProgress = Progress.discreteProgress(totalUnitCount: 100)
@@ -616,14 +616,19 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         }
         let decompressProgress = Progress.discreteProgress(totalUnitCount: 100)
         installProgress.addChild(decompressProgress, withPendingUnitCount: 80)
-        let payloadPath = fm.temporaryDirectory.appendingPathComponent("Payload")
-        if fm.fileExists(atPath: payloadPath.path) {
-            try fm.removeItem(at: payloadPath)
-        }
-        
-        // decompress
-        guard await decompress(url.path, fm.temporaryDirectory.path, decompressProgress) == 0 else {
-            throw "lc.appList.urlFileIsNotIpaError".loc
+        // Normally decompress the .ipa into temp/Payload. For a .deb-extracted app
+        // the Payload is already on disk, so use it directly (no zip round-trip).
+        let payloadPath = extractedPayload ?? fm.temporaryDirectory.appendingPathComponent("Payload")
+        if extractedPayload == nil {
+            if fm.fileExists(atPath: payloadPath.path) {
+                try fm.removeItem(at: payloadPath)
+            }
+            // decompress
+            guard await decompress(url.path, fm.temporaryDirectory.path, decompressProgress) == 0 else {
+                throw "lc.appList.urlFileIsNotIpaError".loc
+            }
+        } else {
+            decompressProgress.completedUnitCount = decompressProgress.totalUnitCount
         }
 
         let payloadContents = try fm.contentsOfDirectory(atPath: payloadPath.path)
@@ -1208,8 +1213,18 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             errorShow = true
             return
         }
-        openNavigationView(view: AnyView(UnionDebInspectorView(preloadURL: tmp, onInstallIPA: { ipaURL in
-            Task { await startInstallApp(ipaURL) }
+        openNavigationView(view: AnyView(UnionDebInspectorView(preloadURL: tmp, onInstallIPA: { payloadURL in
+            Task {
+                self.installprogressVisible = true
+                do {
+                    try await installIpaFile(payloadURL, extractedPayload: payloadURL)
+                } catch {
+                    errorInfo = error.localizedDescription
+                    errorShow = true
+                }
+                self.installprogressVisible = false
+                try? FileManager.default.removeItem(at: payloadURL.deletingLastPathComponent())
+            }
         })))
     }
     

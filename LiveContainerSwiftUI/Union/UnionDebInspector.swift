@@ -301,9 +301,10 @@ enum UnionDebInspector {
         return info
     }
 
-    /// Extract the packaged .app from a .deb and repackage it as an .ipa that
-    /// Union's normal installer can sign and install. Userspace only.
-    static func buildIPA(fromDeb url: URL) throws -> URL {
+    /// Extract the packaged .app from a .deb straight into a Payload/ directory
+    /// that Union's normal installer can sign and install (no zip round-trip).
+    /// Returns the Payload directory. Userspace only.
+    static func extractAppPayload(fromDeb url: URL) throws -> URL {
         let data = try Data(contentsOf: url)
         let members = try parseAr([UInt8](data))
         guard let dataMember = members.first(where: { $0.name.hasPrefix("data.tar") }),
@@ -338,16 +339,21 @@ enum UnionDebInspector {
             try? slice.write(to: dest)
         }
 
-        // Zip Payload/ into an .ipa using the same archiver Union uses elsewhere
-        // (looked up at runtime inside LCUtils, so no link-time dependency).
-        guard let zipData = LCUtils.zipData(forDirectory: work) else {
-            throw NSError(domain: "Union", code: 11, userInfo: [NSLocalizedDescriptionKey: "Couldn't repackage the app bundle."])
+        // Sanity check: the bundle must have a readable Info.plist naming an
+        // executable that actually got extracted. Otherwise we'd install a broken
+        // "Unknown.app" with a (null) binary.
+        let infoURL = appRoot.appendingPathComponent("Info.plist")
+        guard let info = NSDictionary(contentsOf: infoURL) else {
+            try? fm.removeItem(at: work)
+            throw NSError(domain: "Union", code: 12, userInfo: [NSLocalizedDescriptionKey: "Couldn't read Info.plist from the extracted app bundle."])
         }
-        let ipa = fm.temporaryDirectory.appendingPathComponent("\(appName).ipa")
-        try? fm.removeItem(at: ipa)
-        try zipData.write(to: ipa)
-        try? fm.removeItem(at: work)
-        return ipa
+        guard let exec = info["CFBundleExecutable"] as? String, !exec.isEmpty,
+              fm.fileExists(atPath: appRoot.appendingPathComponent(exec).path) else {
+            try? fm.removeItem(at: work)
+            throw NSError(domain: "Union", code: 13, userInfo: [NSLocalizedDescriptionKey: "The extracted app bundle is missing its executable."])
+        }
+
+        return payload
     }
 
     private static func normalizePath(_ raw: String) -> String {
@@ -563,8 +569,8 @@ struct UnionDebInspectorView: View {
                             installing = true
                             DispatchQueue.global(qos: .userInitiated).async {
                                 do {
-                                    let ipa = try UnionDebInspector.buildIPA(fromDeb: src)
-                                    DispatchQueue.main.async { installing = false; onInstall(ipa) }
+                                    let payload = try UnionDebInspector.extractAppPayload(fromDeb: src)
+                                    DispatchQueue.main.async { installing = false; onInstall(payload) }
                                 } catch {
                                     DispatchQueue.main.async { installing = false; self.error = (error as NSError).localizedDescription }
                                 }
