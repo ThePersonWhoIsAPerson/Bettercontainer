@@ -4,24 +4,28 @@
 //
 //  A genuine capability scanner for the Debug section. It runs REAL probes in
 //  Union's own process, using supported APIs and ordinary (sandbox-checked)
-//  syscalls, and reports what the sandbox actually allows:
+//  syscalls, and reports what the device actually allows. Results are grouped so
+//  legitimate userspace capabilities are kept separate from privileged /
+//  sandbox-boundary operations:
 //
-//    Supported   — the operation really worked here.
-//    Restricted  — the OS/sandbox denied it (the boundary is enforced).
-//    Unavailable — the interface isn't present on this OS.
-//    Info        — a reading, not a yes/no capability.
+//    Device               — readings about the device/OS.
+//    Userspace capabilities — things a normal app may genuinely do here.
+//    Union runtime        — extra capability Union's own runtime provides.
+//    Sandbox boundaries   — operations the OS denies (reported, not bypassed).
 //
-//  It does NOT produce a jailbreak verdict. A sandboxed app cannot tell whether
-//  a kernel exploit exists for the device, so any such verdict would be
-//  invented. Nothing here bypasses security, escalates privilege, or runs an
-//  exploit — every probe is a normal call the OS is free to deny, and it is
-//  reported honestly whether it succeeds or fails.
+//  Status: Supported (it worked) / Restricted (OS denied it) / Unavailable
+//  (not present) / Info (a reading). No jailbreak verdict is produced: a
+//  sandboxed app cannot tell whether a kernel exploit exists, so that would be
+//  invented. Nothing here bypasses security, escalates privilege, forges
+//  entitlements, or runs an exploit.
 //
 
 import SwiftUI
 import Foundation
 import UIKit
 import Darwin
+import Security
+import LocalAuthentication
 
 enum UnionCapabilityStatus: String {
     case supported = "Supported"
@@ -49,14 +53,19 @@ enum UnionCapabilityStatus: String {
 
 struct UnionCapabilityResult: Identifiable {
     let id = UUID()
+    let category: String
     let name: String
     let status: UnionCapabilityStatus
     let detail: String
 }
 
-/// The probes. Each returns a real status + detail. Add to `all` over time; the
-/// list is the scanner's (capability, not exploit) database.
+/// The probes. Each returns a real status + detail. The list is the scanner's
+/// (capability, not exploit) database — add supported checks over time.
 enum UnionCapabilityChecks {
+
+    static let categoryOrder = ["Device", "Userspace capabilities", "Union runtime", "Sandbox boundaries"]
+
+    // MARK: Helpers
 
     private static func docPath(_ name: String) -> String {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
@@ -81,42 +90,87 @@ enum UnionCapabilityChecks {
         }
     }
 
-    static func rootProbe() -> (UnionCapabilityStatus, String) {
-        let r = readDirProbe("/")
-        return (.info, r.1)
-    }
+    // MARK: Device
 
     static func deviceProbe() -> (UnionCapabilityStatus, String) {
         let model = UnionSystemInfo.machine(log: { _ in }) ?? "unknown"
         return (.info, "\(model), \(UIDevice.current.systemName) \(UIDevice.current.systemVersion)")
     }
 
-    /// Can this process map executable memory? That is what JIT needs and what
-    /// code-signing enforcement denies. A real mmap+mprotect, cleaned up after.
-    static func execMemoryProbe() -> (UnionCapabilityStatus, String) {
-        let size = Int(getpagesize())
-        let page = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0)
-        if page == UnsafeMutableRawPointer(bitPattern: -1) {
-            return (.unavailable, "mmap failed: \(String(cString: strerror(errno)))")
-        }
-        let rc = mprotect(page, size, PROT_READ | PROT_EXEC)
-        munmap(page, size)
-        if rc == 0 {
-            return (.supported, "executable memory allowed — this process is JIT-capable")
-        }
-        return (.restricted, "executable memory denied — code signing is enforced (\(String(cString: strerror(errno))))")
+    static func rootProbe() -> (UnionCapabilityStatus, String) {
+        (.info, readDirProbe("/").1)
     }
 
-    /// How many processes are visible via sysctl. The sandbox normally limits
-    /// this to the caller; a real query, buffer size only.
-    static func processVisibilityProbe() -> (UnionCapabilityStatus, String) {
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
-        var size = 0
-        if sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) != 0 || size == 0 {
-            return (.restricted, "process list unavailable: \(String(cString: strerror(errno)))")
+    // MARK: Userspace capabilities
+
+    static func userDefaultsProbe() -> (UnionCapabilityStatus, String) {
+        let key = "union.scan.probe"
+        let defaults = UserDefaults.standard
+        defaults.set(Date().timeIntervalSince1970, forKey: key)
+        let ok = defaults.object(forKey: key) != nil
+        defaults.removeObject(forKey: key)
+        return ok ? (.supported, "read and wrote app preferences") : (.restricted, "couldn't persist a preference")
+    }
+
+    static func keychainProbe() -> (UnionCapabilityStatus, String) {
+        let base: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: "union.scan.probe",
+            kSecAttrService as String: "union.scan",
+        ]
+        SecItemDelete(base as CFDictionary)
+        var add = base
+        add[kSecValueData as String] = Data("ok".utf8)
+        let addStatus = SecItemAdd(add as CFDictionary, nil)
+        guard addStatus == errSecSuccess else {
+            return (.restricted, "keychain write denied (OSStatus \(addStatus))")
         }
-        let count = size / MemoryLayout<kinfo_proc>.stride
-        return (.info, "\(count) process entries visible (the sandbox normally limits this to this app)")
+        var query = base
+        query[kSecReturnData as String] = true
+        var out: CFTypeRef?
+        let copyStatus = SecItemCopyMatching(query as CFDictionary, &out)
+        SecItemDelete(base as CFDictionary)
+        return copyStatus == errSecSuccess
+            ? (.supported, "stored and read a keychain item (own access group)")
+            : (.restricted, "keychain read denied (OSStatus \(copyStatus))")
+    }
+
+    static func pasteboardProbe() -> (UnionCapabilityStatus, String) {
+        // Metadata only — does not read contents, so no paste banner is shown.
+        (.supported, "general pasteboard accessible (\(UIPasteboard.general.numberOfItems) item(s))")
+    }
+
+    static func biometricsProbe() -> (UnionCapabilityStatus, String) {
+        let context = LAContext()
+        var error: NSError?
+        let can = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+        let type: String
+        switch context.biometryType {
+        case .faceID: type = "Face ID"
+        case .touchID: type = "Touch ID"
+        default: type = "none"
+        }
+        return can
+            ? (.supported, "\(type) available for authentication")
+            : (.info, "biometrics: \(type) (\(error?.localizedDescription ?? "not available"))")
+    }
+
+    static func batteryProbe() -> (UnionCapabilityStatus, String) {
+        let device = UIDevice.current
+        let was = device.isBatteryMonitoringEnabled
+        device.isBatteryMonitoringEnabled = true
+        let level = device.batteryLevel
+        let state: String
+        switch device.batteryState {
+        case .charging: state = "charging"
+        case .full: state = "full"
+        case .unplugged: state = "unplugged"
+        default: state = "unknown"
+        }
+        device.isBatteryMonitoringEnabled = was
+        return level < 0
+            ? (.info, "battery state: \(state)")
+            : (.supported, "battery \(Int(level * 100))% (\(state))")
     }
 
     static func publicFrameworkProbe(_ path: String) -> (UnionCapabilityStatus, String) {
@@ -135,9 +189,26 @@ enum UnionCapabilityChecks {
         return (.unavailable, "\(path): not loadable")
     }
 
+    // MARK: Union runtime
+
+    /// Can this process map executable memory (what JIT needs, what code-signing
+    /// enforcement denies)? A real mmap+mprotect, cleaned up after.
+    static func execMemoryProbe() -> (UnionCapabilityStatus, String) {
+        let size = Int(getpagesize())
+        let page = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0)
+        if page == UnsafeMutableRawPointer(bitPattern: -1) {
+            return (.unavailable, "mmap failed: \(String(cString: strerror(errno)))")
+        }
+        let rc = mprotect(page, size, PROT_READ | PROT_EXEC)
+        munmap(page, size)
+        return rc == 0
+            ? (.supported, "executable memory allowed — this process is JIT-capable")
+            : (.restricted, "executable memory denied — code signing enforced (\(String(cString: strerror(errno))))")
+    }
+
     /// "Injecting into our own app": load a library into THIS process and run
-    /// its code. This is what LiveContainer/Union does by design — in-process,
-    /// inside the sandbox. A real dlopen + dlsym + call.
+    /// its code. This is Union's in-sandbox loading by design — not injection
+    /// into another app. A real dlopen + dlsym + call.
     static func inProcessExecProbe() -> (UnionCapabilityStatus, String) {
         guard let handle = dlopen("/usr/lib/libz.1.dylib", RTLD_LAZY) else {
             return (.unavailable, "couldn't load libz: \(dlerror().map { String(cString: $0) } ?? "?")")
@@ -147,9 +218,35 @@ enum UnionCapabilityChecks {
             return (.unavailable, "symbol not found")
         }
         typealias ZlibVersion = @convention(c) () -> UnsafePointer<CChar>?
-        let fn = unsafeBitCast(sym, to: ZlibVersion.self)
-        let version = fn().map { String(cString: $0) } ?? "?"
-        return (.supported, "loaded a library into this process and ran its code (zlib \(version)) — this is Union's own in-sandbox loading")
+        let version = unsafeBitCast(sym, to: ZlibVersion.self)().map { String(cString: $0) } ?? "?"
+        return (.supported, "loaded a library into this process and ran its code (zlib \(version))")
+    }
+
+    /// Rootless-style storage: a writable root apps can rely on, recreated with
+    /// Union-managed storage and supported APIs — no protected system files.
+    static func managedStorageProbe() -> (UnionCapabilityStatus, String) {
+        let fm = FileManager.default
+        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return (.restricted, "no writable managed root")
+        }
+        var detail = "writable managed root at \(docs.path)"
+        if let values = try? docs.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let available = values.volumeAvailableCapacityForImportantUsage {
+            detail += " · \(ByteCountFormatter.string(fromByteCount: available, countStyle: .file)) free"
+        }
+        return (.supported, detail + " — rootless-style storage, no system files touched")
+    }
+
+    // MARK: Sandbox boundaries
+
+    static func processVisibilityProbe() -> (UnionCapabilityStatus, String) {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var size = 0
+        if sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) != 0 || size == 0 {
+            return (.restricted, "process list unavailable: \(String(cString: strerror(errno)))")
+        }
+        let count = size / MemoryLayout<kinfo_proc>.stride
+        return (.info, "\(count) process entries visible (the sandbox normally limits this to this app)")
     }
 
     /// "Injecting into another app": you first need its task port. iOS denies
@@ -165,20 +262,31 @@ enum UnionCapabilityChecks {
         return (.restricted, "task_for_pid denied (kern \(kr)) — other apps' memory is unreachable, so code injection into them (e.g. an Apple app) is blocked")
     }
 
-    static let all: [(name: String, run: () -> (UnionCapabilityStatus, String))] = [
-        ("Device & OS", deviceProbe),
-        ("Write: app Documents", { writeProbe(docPath("union_probe.tmp")) }),
-        ("Write: app tmp", { writeProbe((NSTemporaryDirectory() as NSString).appendingPathComponent("union_probe.tmp")) }),
-        ("Write: /private/var/mobile", { writeProbe("/private/var/mobile/union_probe.tmp") }),
-        ("Write: /usr/lib", { writeProbe("/usr/lib/union_probe.tmp") }),
-        ("Read: /var/mobile/Library/Preferences", { readDirProbe("/var/mobile/Library/Preferences") }),
-        ("Read: / (root)", rootProbe),
-        ("Executable memory (JIT)", execMemoryProbe),
-        ("Process visibility", processVisibilityProbe),
-        ("Load framework: Vision (public)", { publicFrameworkProbe("/System/Library/Frameworks/Vision.framework/Vision") }),
-        ("Load framework: SpringBoardServices (private)", { privateFrameworkProbe("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices") }),
-        ("In-process code execution (own app)", inProcessExecProbe),
-        ("Cross-process access (other apps)", crossProcessProbe),
+    // MARK: Registry
+
+    static let all: [(category: String, name: String, run: () -> (UnionCapabilityStatus, String))] = [
+        ("Device", "Device & OS", deviceProbe),
+        ("Device", "Read: / (root)", rootProbe),
+
+        ("Userspace capabilities", "Write: app Documents", { writeProbe(docPath("union_probe.tmp")) }),
+        ("Userspace capabilities", "Write: app tmp", { writeProbe((NSTemporaryDirectory() as NSString).appendingPathComponent("union_probe.tmp")) }),
+        ("Userspace capabilities", "App preferences (UserDefaults)", userDefaultsProbe),
+        ("Userspace capabilities", "Keychain (own access group)", keychainProbe),
+        ("Userspace capabilities", "Pasteboard", pasteboardProbe),
+        ("Userspace capabilities", "Biometrics (LocalAuthentication)", biometricsProbe),
+        ("Userspace capabilities", "Battery", batteryProbe),
+        ("Userspace capabilities", "Load framework: Vision (public)", { publicFrameworkProbe("/System/Library/Frameworks/Vision.framework/Vision") }),
+        ("Userspace capabilities", "Load framework: SpringBoardServices (private)", { privateFrameworkProbe("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices") }),
+
+        ("Union runtime", "Executable memory (JIT)", execMemoryProbe),
+        ("Union runtime", "In-process code execution (own app)", inProcessExecProbe),
+        ("Union runtime", "Managed storage (rootless-style)", managedStorageProbe),
+
+        ("Sandbox boundaries", "Write: /private/var/mobile", { writeProbe("/private/var/mobile/union_probe.tmp") }),
+        ("Sandbox boundaries", "Write: /usr/lib", { writeProbe("/usr/lib/union_probe.tmp") }),
+        ("Sandbox boundaries", "Read: /var/mobile/Library/Preferences", { readDirProbe("/var/mobile/Library/Preferences") }),
+        ("Sandbox boundaries", "Process visibility", processVisibilityProbe),
+        ("Sandbox boundaries", "Cross-process access (other apps)", crossProcessProbe),
     ]
 }
 
@@ -205,8 +313,8 @@ final class UnionCapabilityScanModel: ObservableObject {
         log("Scan started — \(checks.count) checks, in Union's own process.")
         for check in checks {
             let r = check.run()
-            results.append(UnionCapabilityResult(name: check.name, status: r.0, detail: r.1))
-            log("\(check.name): \(r.0.rawValue) — \(r.1)")
+            results.append(UnionCapabilityResult(category: check.category, name: check.name, status: r.0, detail: r.1))
+            log("[\(check.category)] \(check.name): \(r.0.rawValue) — \(r.1)")
             progress += 1
             await Task.yield()
         }
@@ -223,11 +331,20 @@ final class UnionCapabilityScanModel: ObservableObject {
 
     var finds: [UnionCapabilityResult] { results.filter { $0.status == .supported } }
 
+    func results(in category: String) -> [UnionCapabilityResult] {
+        results.filter { $0.category == category }
+    }
+
     func report() -> String {
         var out = "Union Capability Scan\n"
         if let startedAt { out += DateFormatter.localizedString(from: startedAt, dateStyle: .medium, timeStyle: .medium) + "\n" }
-        out += summaryLine() + "\n\n"
-        for r in results { out += "[\(r.status.rawValue)] \(r.name)\n    \(r.detail)\n" }
+        out += summaryLine() + "\n"
+        for category in UnionCapabilityChecks.categoryOrder {
+            let items = results(in: category)
+            guard !items.isEmpty else { continue }
+            out += "\n== \(category) ==\n"
+            for r in items { out += "[\(r.status.rawValue)] \(r.name)\n    \(r.detail)\n" }
+        }
         out += "\n--- Logs ---\n" + logs.joined(separator: "\n") + "\n"
         return out
     }
@@ -253,7 +370,7 @@ struct UnionCapabilityScannerView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             } footer: {
-                Text("Runs real probes in Union's own process using supported APIs only — each is an ordinary call the OS is free to deny, reported honestly either way. No jailbreak verdict: a sandboxed app cannot tell whether an exploit exists, so that would be invented.")
+                Text("Runs real probes in Union's own process using supported APIs only — each is an ordinary call the OS is free to deny, reported honestly either way. Userspace capabilities are listed apart from privileged/boundary operations. No jailbreak verdict: a sandboxed app cannot tell whether an exploit exists, so that would be invented.")
             }
 
             if !model.results.isEmpty {
@@ -266,20 +383,25 @@ struct UnionCapabilityScannerView: View {
                     }
                 }
 
-                Section("Results") {
-                    ForEach(model.results) { result in
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Image(systemName: result.status.symbol).foregroundStyle(result.status.color)
-                                Text(result.name)
-                                Spacer()
-                                Text(result.status.rawValue)
-                                    .font(.caption).foregroundStyle(result.status.color)
+                ForEach(UnionCapabilityChecks.categoryOrder, id: \.self) { category in
+                    let items = model.results(in: category)
+                    if !items.isEmpty {
+                        Section(category) {
+                            ForEach(items) { result in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack {
+                                        Image(systemName: result.status.symbol).foregroundStyle(result.status.color)
+                                        Text(result.name)
+                                        Spacer()
+                                        Text(result.status.rawValue)
+                                            .font(.caption).foregroundStyle(result.status.color)
+                                    }
+                                    Text(result.detail)
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                .padding(.vertical, 1)
                             }
-                            Text(result.detail)
-                                .font(.caption).foregroundStyle(.secondary)
                         }
-                        .padding(.vertical, 1)
                     }
                 }
 
