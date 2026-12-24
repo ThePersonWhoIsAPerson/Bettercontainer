@@ -59,19 +59,6 @@
 				<string>stikjit</string>
 			</array>
 		</dict>
-		<dict>
-			<key>CFBundleURLName</key>
-			<string>xyz.litnis.union.pkgmanager</string>
-			<key>CFBundleURLSchemes</key>
-			<array>
-				<string>sileo</string>
-				<string>cydia</string>
-				<string>zbra</string>
-				<string>filza</string>
-				<string>apt-repo</string>
-				<string>package</string>
-			</array>
-		</dict>
 	</array>
 	<key>CFBundleVersion</key>
 	<string>1.0</string>
