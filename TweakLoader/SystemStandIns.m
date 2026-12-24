@@ -32,6 +32,7 @@
 
 @import UIKit;
 @import ObjectiveC;
+#import "../LiveContainer/UnionProcTable.h"
 #include <dlfcn.h>
 #include <dirent.h>
 #include <errno.h>
@@ -853,11 +854,27 @@ int proc_listpids(uint32_t type, uint32_t typeinfo, void *buffer, int buffersize
 int proc_listallpids(void *buffer, int buffersize);
 
 static int LCProc_listpids(uint32_t type, uint32_t typeinfo, void *buffer, int buffersize) {
-    LCStandInLogOnce("proc_listpids", "Other apps: process list asked, showed only this app");
-    if(!buffer || buffersize <= 0) return (int)sizeof(pid_t);
-    if(buffersize < (int)sizeof(pid_t)) { errno = ENOMEM; return -1; }
-    *(pid_t *)buffer = getpid();
-    return (int)sizeof(pid_t);
+    // Union: answer from the shared process table so a guest sees every Union
+    // guest process (and the host), not just itself. Falls back to self alone
+    // when the table is empty or unreachable.
+    UnionProcRecord recs[UNION_PROC_CAP];
+    int n = UnionProcSnapshot(recs, UNION_PROC_CAP);
+    pid_t pids[UNION_PROC_CAP + 1];
+    int c = 0;
+    BOOL haveSelf = NO;
+    for (int i = 0; i < n && c < (int)(sizeof(pids)/sizeof(pids[0])); i++) {
+        pids[c++] = recs[i].pid;
+        if (recs[i].pid == getpid()) haveSelf = YES;
+    }
+    if (!haveSelf && c < (int)(sizeof(pids)/sizeof(pids[0]))) pids[c++] = getpid();
+    LCStandInLogOnce("proc_listpids", "Other apps: process list asked, showed Union's guest processes");
+    int need = c * (int)sizeof(pid_t);
+    if(!buffer || buffersize <= 0) return need;
+    int canCopy = buffersize / (int)sizeof(pid_t);
+    if (canCopy > c) canCopy = c;
+    if (canCopy <= 0) { errno = ENOMEM; return -1; }
+    memcpy(buffer, pids, (size_t)canCopy * sizeof(pid_t));
+    return canCopy * (int)sizeof(pid_t);
 }
 
 static int LCProc_listallpids(void *buffer, int buffersize) {

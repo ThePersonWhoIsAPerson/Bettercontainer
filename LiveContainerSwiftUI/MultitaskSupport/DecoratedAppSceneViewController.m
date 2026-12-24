@@ -6,6 +6,7 @@
 #import "PiPManager.h"
 #import "VirtualWindowsHostView.h"
 #import "../../LiveContainer/Localization.h"
+#import "../../LiveContainer/UnionProcTable.h"
 #import "utils.h"
 
 @interface DecoratedAppSceneViewController()
@@ -326,6 +327,10 @@
 - (void)appSceneVCAppDidExit:(AppSceneViewController*)vc {
     BOOL skipTerminationScreen = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCSkipTerminatedScreen"];
     BOOL isManual = _isAppTerminationRequested;
+    // Union: the guest process is gone, so drop it from the shared process table.
+    if(self.pid > 0) {
+        UnionProcUnregister(self.pid);
+    }
     if(isManual || skipTerminationScreen) {
         
         MultitaskDockManager *dock = [MultitaskDockManager shared];
@@ -365,6 +370,14 @@
         } else {
             self.pid = vc.pid;
             [self updateOriginalFrame];
+            // Union: record this guest in the shared process table so sibling
+            // guests (a shell, a package manager) can see it, and register the
+            // host once as its parent. Best-effort; failure changes nothing.
+            {
+                const char *bundle = vc.bundleId.UTF8String ?: "";
+                UnionProcRegister(getpid(), 0, "Union", "xyz.litnis.union");
+                UnionProcRegister(self.pid, getpid(), bundle, bundle);
+            }
             if (self.pidAvailableHandler) {
                 self.pidAvailableHandler(@(self.pid), nil);
             }
