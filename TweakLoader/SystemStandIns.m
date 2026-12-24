@@ -36,7 +36,6 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <libproc.h>
 #include <limits.h>
 #include <mach/mach.h>
 #include <stdarg.h>
@@ -637,6 +636,11 @@ BOOL LCHandleInstallLink(NSURL *url, void (^completion)(BOOL)) {
 // Apps with "proc_info-allow" expect to list running processes. Union never
 // touches the real process list: the app is shown only itself. (Which apps are
 // installed is answered separately by the app-list stand-in above.)
+
+// <libproc.h> isn't on the iOS SDK include path; the symbols exist at runtime,
+// so declaring them is enough to take their address and hook them.
+int proc_listpids(uint32_t type, uint32_t typeinfo, void *buffer, int buffersize);
+int proc_listallpids(void *buffer, int buffersize);
 
 static int LCProc_listpids(uint32_t type, uint32_t typeinfo, void *buffer, int buffersize) {
     LCStandInLogOnce("proc_listpids", "Other apps: process list asked, showed only this app");
