@@ -120,6 +120,8 @@ struct LCSettingsView: View {
                                     subtitle: "Weekly limit, expiry, delete") { UnionAppIDsView() }
                         settingsRow("Devices", icon: "iphone", color: .blue,
                                     subtitle: "Registered to your account") { UnionDevicesView() }
+                        settingsRow("TestFlight", icon: "paperplane.fill", color: .blue,
+                                    subtitle: "Testers, builds, export for upload") { UnionTestFlightView() }
                     } header: {
                         Text("Apple Developer")
                     }
