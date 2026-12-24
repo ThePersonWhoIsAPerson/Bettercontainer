@@ -29,6 +29,7 @@
 
 import SwiftUI
 import Foundation
+import UIKit
 import Compression
 import UniformTypeIdentifiers
 
@@ -103,6 +104,14 @@ enum UnionDebInspector {
 
     // MARK: gzip / deflate
 
+    static func decompress(_ bytes: [UInt8], _ compression: String) -> [UInt8]? {
+        switch compression {
+        case "gzip": return gunzip(bytes)
+        case "xz":   return streamDecode(bytes, COMPRESSION_LZMA)
+        default:     return nil
+        }
+    }
+
     private static func gunzip(_ bytes: [UInt8]) -> [UInt8]? {
         guard bytes.count > 18, bytes[0] == 0x1f, bytes[1] == 0x8b, bytes[2] == 8 else { return nil }
         let flg = bytes[3]
@@ -116,14 +125,14 @@ enum UnionDebInspector {
         if flg & 0x10 != 0 { while idx < bytes.count && bytes[idx] != 0 { idx += 1 }; idx += 1 } // FCOMMENT
         if flg & 0x02 != 0 { idx += 2 } // FHCRC
         guard idx < bytes.count - 8 else { return nil }
-        let deflate = Array(bytes[idx..<(bytes.count - 8)])
-        return rawInflate(deflate)
+        return streamDecode(Array(bytes[idx..<(bytes.count - 8)]), COMPRESSION_ZLIB)
     }
 
-    private static func rawInflate(_ input: [UInt8]) -> [UInt8]? {
+    private static func streamDecode(_ input: [UInt8], _ algorithm: compression_algorithm) -> [UInt8]? {
+        guard !input.isEmpty else { return nil }
         let streamPtr = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
         defer { streamPtr.deallocate() }
-        guard compression_stream_init(streamPtr, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+        guard compression_stream_init(streamPtr, COMPRESSION_STREAM_DECODE, algorithm) == COMPRESSION_STATUS_OK else {
             return nil
         }
         defer { compression_stream_destroy(streamPtr) }
@@ -224,7 +233,7 @@ enum UnionDebInspector {
             throw UnionDebError.noControl
         }
         info.controlCompression = compressionLabel(control.name)
-        if info.controlCompression == "gzip", let tar = gunzip(control.data) {
+        if let tar = decompress(control.data, info.controlCompression) {
             let entries = parseTar(tar)
             for e in entries {
                 let base = (e.name as NSString).lastPathComponent
@@ -241,7 +250,7 @@ enum UnionDebInspector {
         // data member
         if let dataMember = members.first(where: { $0.name.hasPrefix("data.tar") }) {
             info.dataCompression = compressionLabel(dataMember.name)
-            if info.dataCompression == "gzip", let tar = gunzip(dataMember.data) {
+            if let tar = decompress(dataMember.data, info.dataCompression) {
                 info.dataDecoded = true
                 let entries = parseTar(tar)
                 info.payloadPaths = entries.map { normalizePath($0.name) }.filter { !$0.isEmpty }
@@ -318,8 +327,7 @@ enum UnionDebInspector {
         let data = try Data(contentsOf: url)
         let members = try parseAr([UInt8](data))
         guard let dataMember = members.first(where: { $0.name.hasPrefix("data.tar") }),
-              compressionLabel(dataMember.name) == "gzip",
-              let tar = gunzip(dataMember.data) else {
+              let tar = decompress(dataMember.data, compressionLabel(dataMember.name)) else {
             throw UnionDebError.noControl
         }
         let fm = FileManager.default
@@ -339,6 +347,30 @@ enum UnionDebInspector {
             try? slice.write(to: dest)
         }
         return root
+    }
+
+    // MARK: report
+
+    static func report(_ i: UnionDebInfo) -> String {
+        var s = "Union Package Inspector — .deb\n"
+        s += "Name: \(i.name)\nVersion: \(i.version)\nArchitecture: \(i.architecture)\n"
+        if let m = i.control["Maintainer"] { s += "Maintainer: \(m)\n" }
+        if let d = i.control["Depends"] { s += "Depends: \(d)\n" }
+        s += "control/data compression: \(i.controlCompression) / \(i.dataCompression)\n"
+        s += "\nVerdict [\(i.verdictStatus.rawValue)]: \(i.verdict)\n"
+        if !i.jailbreakDeps.isEmpty { s += "Jailbreak frameworks: \(i.jailbreakDeps.joined(separator: ", "))\n" }
+        if !i.scripts.isEmpty {
+            s += "\nMaintainer scripts (listed, NOT run):\n"
+            s += i.scripts.map { "  \($0.name) (\($0.size) B)" }.joined(separator: "\n") + "\n"
+        }
+        if !i.targetDirs.isEmpty {
+            s += "\nTarget locations:\n" + i.targetDirs.map { "  \($0)" }.joined(separator: "\n") + "\n"
+        }
+        if !i.payloadPaths.isEmpty {
+            s += "\nPayload (\(i.payloadPaths.count) files):\n"
+            s += i.payloadPaths.prefix(1000).map { "  \($0)" }.joined(separator: "\n") + "\n"
+        }
+        return s
     }
 }
 
@@ -494,6 +526,16 @@ struct UnionDebInspectorView: View {
         }
         .navigationTitle("Package Inspector")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if info != nil || ipaInfo != nil {
+                Button {
+                    if let ipa = ipaInfo { UIPasteboard.general.string = UnionIPAInspector.report(ipa) }
+                    else if let d = info { UIPasteboard.general.string = UnionDebInspector.report(d) }
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+            }
+        }
         .fileImporter(isPresented: $picking,
                       allowedContentTypes: [UTType(filenameExtension: "deb") ?? .data,
                                             UTType(filenameExtension: "ipa") ?? .data,

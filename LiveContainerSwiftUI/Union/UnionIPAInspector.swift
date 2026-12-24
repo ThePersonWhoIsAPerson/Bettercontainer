@@ -352,6 +352,30 @@ enum UnionIPAInspector {
         return info
     }
 
+    static func report(_ i: UnionIPAInfo) -> String {
+        var s = "Union Package Inspector — .ipa/.tipa\n"
+        s += "Name: \(i.bundleName)\nBundle ID: \(i.bundleId)\nVersion: \(i.version)\n"
+        s += "Executable: \(i.executable)\nMinimum iOS: \(i.minOS)\n"
+        if !i.archs.isEmpty { s += "Architectures: \(i.archs.joined(separator: ", "))\n" }
+        s += "\nVerdict [\(i.verdictStatus.rawValue)]: \(i.verdict)\n"
+        if !i.notableEntitlements.isEmpty {
+            s += "\nPrivileged entitlements (stripped on an ordinary re-sign):\n"
+            s += i.notableEntitlements.map { "  \($0)" }.joined(separator: "\n") + "\n"
+        }
+        if !i.entitlements.isEmpty {
+            s += "\nAll entitlements (\(i.entitlements.count)):\n"
+            s += i.entitlements.map { "  \($0)" }.joined(separator: "\n") + "\n"
+        }
+        if !i.jailbreakDeps.isEmpty { s += "\nJailbreak dependencies: \(i.jailbreakDeps.joined(separator: ", "))\n" }
+        if !i.embedded.isEmpty {
+            s += "\nEmbedded helpers (\(i.embedded.count)):\n" + i.embedded.map { "  \($0)" }.joined(separator: "\n") + "\n"
+        }
+        if !i.dylibs.isEmpty {
+            s += "\nLinked libraries (\(i.dylibs.count)):\n" + i.dylibs.map { "  \($0)" }.joined(separator: "\n") + "\n"
+        }
+        return s
+    }
+
     private static func computeVerdict(_ info: inout UnionIPAInfo) {
         if !info.jailbreakDeps.isEmpty {
             info.verdictStatus = .restricted
