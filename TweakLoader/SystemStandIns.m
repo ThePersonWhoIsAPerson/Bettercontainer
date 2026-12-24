@@ -193,6 +193,33 @@ static char *LCFile_realpath(const char *path, char *resolved) {
     strlcpy(resolved, clean, PATH_MAX);
     return resolved;
 }
+static FILE *LCFile_freopen(const char *path, const char *mode, FILE *stream) { MAP(path); return freopen(pathMapped, mode, stream); }
+// Darwin's atomic renames. Foundation's -replaceItemAtURL: and libapt's "write to
+// partial/, swap into lists/" both go through these rather than plain rename(2),
+// so without them a downloaded Packages index escapes the fake root and APT then
+// can't find it ("…_Packages doesn't exist"). MAP maps only absolute system paths.
+extern int renamex_np(const char *from, const char *to, unsigned int flags);
+extern int renameatx_np(int fromfd, const char *from, int tofd, const char *to, unsigned int flags);
+static int LCFile_renamex_np(const char *from, const char *to, unsigned int flags) { MAP(from); MAP(to); return renamex_np(fromMapped, toMapped, flags); }
+static int LCFile_renameat(int fromfd, const char *from, int tofd, const char *to) { MAP(from); MAP(to); return renameat(fromfd, fromMapped, tofd, toMapped); }
+static int LCFile_renameatx_np(int fromfd, const char *from, int tofd, const char *to, unsigned int flags) { MAP(from); MAP(to); return renameatx_np(fromfd, fromMapped, tofd, toMapped, flags); }
+// The *at family. For an absolute path the OS ignores the dirfd, so mapping the
+// path (MAP leaves relative paths untouched) is correct.
+static int LCFile_openat(int fd, const char *path, int flags, ...) {
+    mode_t mode = 0;
+    if(flags & O_CREAT) {
+        va_list list;
+        va_start(list, flags);
+        mode = (mode_t)va_arg(list, int);
+        va_end(list);
+    }
+    MAP(path);
+    return openat(fd, pathMapped, flags, mode);
+}
+static int LCFile_fstatat(int fd, const char *path, struct stat *info, int flag) { MAP(path); return fstatat(fd, pathMapped, info, flag); }
+static int LCFile_faccessat(int fd, const char *path, int mode, int flag) { MAP(path); return faccessat(fd, pathMapped, mode, flag); }
+static int LCFile_mkdirat(int fd, const char *path, mode_t mode) { MAP(path); return mkdirat(fd, pathMapped, mode); }
+static int LCFile_unlinkat(int fd, const char *path, int flag) { MAP(path); return unlinkat(fd, pathMapped, flag); }
 
 static void LCHookFileFunctions(void) {
     struct { void *function, *replacement; } functions[] = {
@@ -202,7 +229,10 @@ static void LCHookFileFunctions(void) {
         { rmdir, LCFile_rmdir }, { unlink, LCFile_unlink }, { remove, LCFile_remove },
         { rename, LCFile_rename }, { symlink, LCFile_symlink }, { readlink, LCFile_readlink },
         { chmod, LCFile_chmod }, { truncate, LCFile_truncate }, { utimes, LCFile_utimes },
-        { realpath, LCFile_realpath },
+        { realpath, LCFile_realpath }, { freopen, LCFile_freopen },
+        { renamex_np, LCFile_renamex_np }, { renameat, LCFile_renameat }, { renameatx_np, LCFile_renameatx_np },
+        { openat, LCFile_openat }, { fstatat, LCFile_fstatat }, { faccessat, LCFile_faccessat },
+        { mkdirat, LCFile_mkdirat }, { unlinkat, LCFile_unlinkat },
     };
     for(size_t i = 0; i < sizeof(functions) / sizeof(functions[0]); i++) {
         LCReplaceFunction(functions[i].function, functions[i].replacement);
@@ -326,15 +356,22 @@ static void LCSetUpFiles(void) {
                               @"var/lib/apt/lists/partial", @"var/lib/apt/lists/auxfiles", @"var/cache/apt/archives/partial",
                               @"var/lib/dpkg/info", @"var/lib/dpkg/updates", @"var/lib/dpkg/triggers",
                               @"etc/apt/sources.list.d", @"etc/apt/preferences.d", @"usr/lib", @"usr/bin", @"usr/share",
+                              // Sileo's own layout: it keeps its dpkg database under /Library/dpkg
+                              // (the classic Cydia path) and its sources under /etc/apt/sileo.list.d,
+                              // not the standard /var/lib/dpkg + sources.list.d. The device Stand-In
+                              // Log showed it reading exactly these, so seed them too.
+                              @"Library/dpkg/info", @"Library/dpkg/updates", @"Library/dpkg/triggers",
+                              @"etc/apt/sileo.list.d",
                               @"var/jb/var/lib/apt/lists/partial", @"var/jb/var/cache/apt/archives/partial",
                               @"var/jb/var/lib/dpkg/info", @"var/jb/var/lib/dpkg/updates", @"var/jb/var/lib/dpkg/triggers",
-                              @"var/jb/etc/apt/sources.list.d", @"var/jb/etc/apt/preferences.d", @"var/jb/usr/lib"]) {
+                              @"var/jb/etc/apt/sources.list.d", @"var/jb/etc/apt/sileo.list.d",
+                              @"var/jb/etc/apt/preferences.d", @"var/jb/usr/lib", @"var/jb/Library/dpkg/info"]) {
         if(![NSFileManager.defaultManager createDirectoryAtPath:[root stringByAppendingPathComponent:folder]
                                     withIntermediateDirectories:YES attributes:nil error:nil]) failed++;
     }
     // dpkg expects a status (and available) database to exist; an empty one means
     // "nothing installed", which is fine for browsing repos.
-    for(NSString *dbRel in @[@"var/lib/dpkg", @"var/jb/var/lib/dpkg"]) {
+    for(NSString *dbRel in @[@"var/lib/dpkg", @"var/jb/var/lib/dpkg", @"Library/dpkg", @"var/jb/Library/dpkg"]) {
         for(NSString *dbFile in @[@"status", @"available"]) {
             NSString *p = [[root stringByAppendingPathComponent:dbRel] stringByAppendingPathComponent:dbFile];
             if(![NSFileManager.defaultManager fileExistsAtPath:p])
