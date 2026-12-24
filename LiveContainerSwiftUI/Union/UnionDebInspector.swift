@@ -347,6 +347,7 @@ enum UnionDebInspector {
 struct UnionDebInspectorView: View {
     @State private var picking = false
     @State private var info: UnionDebInfo?
+    @State private var ipaInfo: UnionIPAInfo?
     @State private var error: String?
     @State private var sourceURL: URL?
     @State private var extractedPath: String?
@@ -357,7 +358,7 @@ struct UnionDebInspectorView: View {
                 Button {
                     picking = true
                 } label: {
-                    Label("Choose a .deb package", systemImage: "shippingbox")
+                    Label("Choose a .deb, .ipa or .tipa", systemImage: "shippingbox")
                 }
             } footer: {
                 Text("Static inspection only. Maintainer scripts are listed but never run, nothing is installed to the system, and no entitlements are granted. Extraction, if you choose it, goes only into Union's own Documents.")
@@ -365,6 +366,56 @@ struct UnionDebInspectorView: View {
 
             if let error {
                 Section("Error") { Text(error).foregroundStyle(.orange) }
+            }
+
+            if let ipa = ipaInfo {
+                Section("Application") {
+                    row("Name", ipa.bundleName)
+                    row("Bundle ID", ipa.bundleId)
+                    row("Version", ipa.version)
+                    row("Executable", ipa.executable)
+                    row("Minimum iOS", ipa.minOS)
+                    if !ipa.archs.isEmpty { row("Architectures", ipa.archs.joined(separator: ", ")) }
+                }
+                Section("Verdict") {
+                    HStack(alignment: .top) {
+                        Image(systemName: ipa.verdictStatus.symbol).foregroundStyle(ipa.verdictStatus.color)
+                        Text(ipa.verdict).font(.callout)
+                    }
+                }
+                if !ipa.notableEntitlements.isEmpty {
+                    Section("Privileged entitlements (not honored after re-sign)") {
+                        ForEach(ipa.notableEntitlements, id: \.self) {
+                            Text($0).font(.system(size: 12).monospaced()).foregroundStyle(.orange)
+                        }
+                    }
+                }
+                if !ipa.entitlements.isEmpty {
+                    Section("All entitlements (\(ipa.entitlements.count))") {
+                        ForEach(ipa.entitlements, id: \.self) {
+                            Text($0).font(.system(size: 11).monospaced()).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if !ipa.jailbreakDeps.isEmpty {
+                    Section("Jailbreak dependencies") {
+                        ForEach(ipa.jailbreakDeps, id: \.self) { Text($0).foregroundStyle(.orange) }
+                    }
+                }
+                if !ipa.embedded.isEmpty {
+                    Section("Embedded helpers (\(ipa.embedded.count))") {
+                        ForEach(ipa.embedded.prefix(60), id: \.self) {
+                            Text($0).font(.system(size: 11).monospaced()).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if !ipa.dylibs.isEmpty {
+                    Section("Linked libraries (\(ipa.dylibs.count))") {
+                        ForEach(ipa.dylibs.prefix(120), id: \.self) {
+                            Text($0).font(.system(size: 11).monospaced()).foregroundStyle(.secondary)
+                        }
+                    }
+                }
             }
 
             if let info {
@@ -444,17 +495,25 @@ struct UnionDebInspectorView: View {
         .navigationTitle("Package Inspector")
         .navigationBarTitleDisplayMode(.inline)
         .fileImporter(isPresented: $picking,
-                      allowedContentTypes: [UTType(filenameExtension: "deb") ?? .data, .data],
+                      allowedContentTypes: [UTType(filenameExtension: "deb") ?? .data,
+                                            UTType(filenameExtension: "ipa") ?? .data,
+                                            UTType(filenameExtension: "tipa") ?? .data,
+                                            .data],
                       allowsMultipleSelection: false) { result in
-            error = nil; info = nil; extractedPath = nil
+            error = nil; info = nil; ipaInfo = nil; extractedPath = nil
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let ext = url.pathExtension.lowercased()
                 do {
                     sourceURL = url
-                    info = try UnionDebInspector.inspect(url: url)
+                    if ext == "ipa" || ext == "tipa" {
+                        ipaInfo = try UnionIPAInspector.inspect(url: url)
+                    } else {
+                        info = try UnionDebInspector.inspect(url: url)
+                    }
                 } catch {
                     self.error = (error as NSError).localizedDescription
                 }
