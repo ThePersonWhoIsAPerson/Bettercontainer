@@ -74,15 +74,19 @@ struct UnionImportedCertsSection: View {
 struct UnionImportCertSheet: View {
     @Environment(\.dismiss) private var dismiss
 
-    private enum PickKind { case p12, provision }
-
     @State private var name = ""
     @State private var password = ""
     @State private var p12URL: URL?
     @State private var provisionURL: URL?
-    @State private var picking: PickKind?
+    @State private var pickingP12 = false
+    @State private var pickingProvision = false
     @State private var error: String?
     @State private var working = false
+
+    // Allow everything in the Files picker and validate ourselves, so a .p12 or
+    // .mobileprovision is never greyed out because iOS didn't match its UTType.
+    private var p12Types: [UTType] { [.pkcs12, UTType(filenameExtension: "p12") ?? .data, .data, .item] }
+    private var provisionTypes: [UTType] { [UTType(filenameExtension: "mobileprovision") ?? .data, .data, .item] }
 
     var body: some View {
         NavigationView {
@@ -92,11 +96,11 @@ struct UnionImportCertSheet: View {
                         .autocorrectionDisabled()
                 }
                 Section {
-                    Button { picking = .p12 } label: {
+                    Button { pickingP12 = true } label: {
                         row("Certificate (.p12)", value: p12URL?.lastPathComponent)
                     }
                     SecureField("Certificate password", text: $password)
-                    Button { picking = .provision } label: {
+                    Button { pickingProvision = true } label: {
                         row("Profile (.mobileprovision)", value: provisionURL?.lastPathComponent)
                     }
                 } footer: {
@@ -111,23 +115,26 @@ struct UnionImportCertSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Import") { importCert() }
-                        .disabled(p12URL == nil || provisionURL == nil || working)
+                    if working {
+                        ProgressView()
+                    } else {
+                        Button("Import") { importCert() }
+                            .disabled(p12URL == nil || provisionURL == nil)
+                    }
                 }
             }
-            .fileImporter(isPresented: Binding(get: { picking != nil }, set: { if !$0 { picking = nil } }),
-                          allowedContentTypes: allowedTypes,
-                          allowsMultipleSelection: false) { result in
-                handlePick(result)
+            // Two separate importers with their own static types — a single
+            // importer with dynamic allowedContentTypes presents with the wrong
+            // types and greys out the file you're trying to pick.
+            .fileImporter(isPresented: $pickingP12, allowedContentTypes: p12Types, allowsMultipleSelection: false) { result in
+                if case .success(let urls) = result, let url = urls.first { p12URL = url }
+                else if case .failure(let e) = result { error = e.localizedDescription }
+            }
+            .fileImporter(isPresented: $pickingProvision, allowedContentTypes: provisionTypes, allowsMultipleSelection: false) { result in
+                if case .success(let urls) = result, let url = urls.first { provisionURL = url }
+                else if case .failure(let e) = result { error = e.localizedDescription }
             }
         }
-    }
-
-    private var allowedTypes: [UTType] {
-        if picking == .provision {
-            return [UTType(filenameExtension: "mobileprovision") ?? .data]
-        }
-        return [.pkcs12, UTType(filenameExtension: "p12") ?? .data]
     }
 
     private func row(_ title: String, value: String?) -> some View {
@@ -135,17 +142,6 @@ struct UnionImportCertSheet: View {
             Text(title).foregroundColor(.primary)
             Spacer()
             Text(value ?? "Choose").foregroundColor(.secondary).lineLimit(1).truncationMode(.middle)
-        }
-    }
-
-    private func handlePick(_ result: Result<[URL], Error>) {
-        let kind = picking
-        switch result {
-        case .success(let urls):
-            guard let url = urls.first else { return }
-            if kind == .provision { provisionURL = url } else { p12URL = url }
-        case .failure(let e):
-            error = e.localizedDescription
         }
     }
 

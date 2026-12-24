@@ -1,0 +1,44 @@
+name: Union - Build IPA (artifact only)
+
+# Manual builds that produce Union.ipa as a downloadable artifact on a
+# GitHub-hosted macOS runner. It never creates a release and never touches
+# apps.json, so it cannot update the published app — the .ipa is published to
+# litnis.xyz by hand.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build Union.ipa
+    runs-on: macos-15
+    env:
+      scheme: LiveContainer
+      archive_path: archive
+    steps:
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+      - name: Show toolchain
+        run: xcodebuild -version && swift --version && rustc --version || true
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Archive
+        run: |
+          xcodebuild archive \
+            -archivePath "$archive_path" \
+            -scheme "$scheme" \
+            -project LiveContainer.xcodeproj \
+            -sdk iphoneos -arch arm64 -configuration Release \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            -quiet
+      - name: Create IPA
+        run: sh .github/build_github.sh
+      - name: Upload Union.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: Union.ipa
+          path: Union.ipa
+          if-no-files-found: error
