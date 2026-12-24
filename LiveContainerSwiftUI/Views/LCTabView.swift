@@ -149,6 +149,14 @@ struct LCTabView: View {
     }
 
     func dispatchURL(url: URL) {
+        // Union: a package-manager scheme (sileo://, cydia://, zbra://, …) that iOS
+        // routed to us because we declare it. Hand it to the guest app that owns the
+        // scheme, carrying the original URL through so e.g. "Add to Sileo" works.
+        if let routing = UnionURLSchemes.routing(for: url, apps: sharedModel.apps + sharedModel.hiddenApps) {
+            sharedModel.selectedTab = .apps
+            sharedModel.deepLink = routing.deepLink
+            return
+        }
         if url.host?.lowercased() == "enable-jit" {
             let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
             if items.contains(where: { $0.name == "pid" }) {

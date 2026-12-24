@@ -54,7 +54,13 @@ static BOOL LCStandInsOn(void) {
     static BOOL on;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        on = NSUserDefaults.lcGuestAppId && !NSUserDefaults.isSideStore && [NSUserDefaults.guestAppInfo[@"UnionStandIns"] boolValue];
+        // Per-app "stand in for system access", OR the global fake-jailbreak
+        // environment (default on). The latter lets every guest — .ipa as well
+        // as .deb — see a writable fake root without being reinstalled.
+        BOOL perApp = [NSUserDefaults.guestAppInfo[@"UnionStandIns"] boolValue];
+        id globalFJB = [NSUserDefaults.lcSharedDefaults objectForKey:@"UnionFakeJailbreak"];
+        BOOL globalOn = globalFJB ? [globalFJB boolValue] : YES;
+        on = NSUserDefaults.lcGuestAppId && !NSUserDefaults.isSideStore && (perApp || globalOn);
     });
     return on;
 }
