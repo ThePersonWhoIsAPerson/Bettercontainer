@@ -135,6 +135,36 @@ enum UnionCapabilityChecks {
         return (.unavailable, "\(path): not loadable")
     }
 
+    /// "Injecting into our own app": load a library into THIS process and run
+    /// its code. This is what LiveContainer/Union does by design — in-process,
+    /// inside the sandbox. A real dlopen + dlsym + call.
+    static func inProcessExecProbe() -> (UnionCapabilityStatus, String) {
+        guard let handle = dlopen("/usr/lib/libz.1.dylib", RTLD_LAZY) else {
+            return (.unavailable, "couldn't load libz: \(dlerror().map { String(cString: $0) } ?? "?")")
+        }
+        defer { dlclose(handle) }
+        guard let sym = dlsym(handle, "zlibVersion") else {
+            return (.unavailable, "symbol not found")
+        }
+        typealias ZlibVersion = @convention(c) () -> UnsafePointer<CChar>?
+        let fn = unsafeBitCast(sym, to: ZlibVersion.self)
+        let version = fn().map { String(cString: $0) } ?? "?"
+        return (.supported, "loaded a library into this process and ran its code (zlib \(version)) — this is Union's own in-sandbox loading")
+    }
+
+    /// "Injecting into another app": you first need its task port. iOS denies
+    /// task_for_pid to third-party apps, so other processes' memory is
+    /// unreachable. This only ASKS and reports the denial — it injects nothing.
+    static func crossProcessProbe() -> (UnionCapabilityStatus, String) {
+        var port: mach_port_t = 0
+        let kr = task_for_pid(mach_task_self_, 1, &port) // pid 1 = launchd
+        if kr == KERN_SUCCESS {
+            mach_port_deallocate(mach_task_self_, port)
+            return (.supported, "obtained another process's task port — unexpected on stock iOS")
+        }
+        return (.restricted, "task_for_pid denied (kern \(kr)) — other apps' memory is unreachable, so code injection into them (e.g. an Apple app) is blocked")
+    }
+
     static let all: [(name: String, run: () -> (UnionCapabilityStatus, String))] = [
         ("Device & OS", deviceProbe),
         ("Write: app Documents", { writeProbe(docPath("union_probe.tmp")) }),
@@ -147,6 +177,8 @@ enum UnionCapabilityChecks {
         ("Process visibility", processVisibilityProbe),
         ("Load framework: Vision (public)", { publicFrameworkProbe("/System/Library/Frameworks/Vision.framework/Vision") }),
         ("Load framework: SpringBoardServices (private)", { privateFrameworkProbe("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices") }),
+        ("In-process code execution (own app)", inProcessExecProbe),
+        ("Cross-process access (other apps)", crossProcessProbe),
     ]
 }
 
