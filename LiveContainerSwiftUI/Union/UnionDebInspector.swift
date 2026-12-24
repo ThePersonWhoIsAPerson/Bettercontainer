@@ -113,6 +113,9 @@ enum UnionDebInspector {
         // so these go through Union Engine's pure-Rust decoders (lzma-rs / ruzstd).
         case "lzma": return engineDecompress(bytes, "lzma")
         case "zstd": return engineDecompress(bytes, "zstd")
+        // iOS has no bzip2 decoder either, so old-style .deb (data.tar.bz2) also
+        // goes through the engine (bzip2-rs, pure Rust).
+        case "bzip2": return engineDecompress(bytes, "bzip2")
         case "none": return bytes   // uncompressed data.tar
         default:     return nil
         }

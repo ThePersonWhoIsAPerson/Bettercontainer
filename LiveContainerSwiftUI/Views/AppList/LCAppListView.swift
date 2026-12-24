@@ -649,6 +649,17 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             throw "lc.appList.infoPlistCannotReadError".loc
         }
 
+        // Union: a .tipa/.ipa (not a .deb — those already bundled before this call)
+        // gets the same treatment .deb apps do when the fake-jailbreak environment
+        // is on: pull any missing runtime libraries the app links (libzstd, Cephei,
+        // libiosexec, …) from the configured repos into its Frameworks so dyld can
+        // resolve them. TrollStore / Procursus apps often expect jailbreak libraries
+        // that aren't on a stock device. Best-effort; install proceeds regardless.
+        if extractedPayload == nil,
+           LCUtils.appGroupUserDefault.object(forKey: "UnionFakeJailbreak") as? Bool ?? true {
+            _ = await UnionPackageManager.bundleLibraries(intoPayload: payloadPath)
+        }
+
         // Union: say which features won't work before installing.
         let compatibility = UnionCompatibility.check(app: appFolderPath)
         if compatibility.needsWarning {

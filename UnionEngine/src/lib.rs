@@ -790,7 +790,7 @@ pub extern "C" fn ue_free(ptr: *mut c_char) {
 // pure-Rust decoders cover both, verified against xz(1)/zstd(1) output.
 // ---------------------------------------------------------------------------
 
-/// Decompress `input` using `format` ("lzma", "xz" or "zstd"). On success writes
+/// Decompress `input` using `format` ("lzma", "xz", "zstd" or "bzip2"). On success writes
 /// the length to `out_len` and returns a heap buffer the caller must release with
 /// `ue_free_buffer`. Returns null on any failure.
 #[unsafe(no_mangle)]
@@ -823,6 +823,7 @@ pub extern "C" fn ue_decompress(
                 .map_err(|_| ())
         }
         "zstd" => decode_zstd(data),
+        "bzip2" => decode_bzip2(data),
         _ => Err(()),
     };
 
@@ -837,6 +838,15 @@ pub extern "C" fn ue_decompress(
         }
         Err(_) => std::ptr::null_mut(),
     }
+}
+
+fn decode_bzip2(data: &[u8]) -> Result<Vec<u8>, ()> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    bzip2_rs::DecoderReader::new(data)
+        .read_to_end(&mut out)
+        .map(|_| out)
+        .map_err(|_| ())
 }
 
 fn decode_zstd(data: &[u8]) -> Result<Vec<u8>, ()> {
