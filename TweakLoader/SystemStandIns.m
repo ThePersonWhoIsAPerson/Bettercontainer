@@ -383,6 +383,25 @@ static void LCHookPathMethods(Class cls, const char *const *names, unsigned mask
     for(; cls && *names; names++) LCHookPathMethod(cls, *names, mask);
 }
 
+// Sileo writes its sileolists files through a file handle and, when the file
+// isn't there yet, with Swift's Data.write. Swift's own file code doesn't go
+// through these hooks, so it would aim at the real /var ("The folder ...
+// doesn't exist"). Make the empty file first, so the handle is used instead.
+static void LCHookSileoLists(void) {
+    SEL sel = @selector(fileHandleForWritingAtPath:);
+    Method method = class_getClassMethod(NSFileHandle.class, sel);
+    if(!method) return;
+    id (*original)(id, SEL, NSString *) = (id (*)(id, SEL, NSString *))method_getImplementation(method);
+    method_setImplementation(method, imp_implementationWithBlock(^id(id receiver, NSString *path) {
+        char mapped[PATH_MAX];
+        if([path containsString:@"/var/lib/apt/sileolists/"] && LCMapPathQuietly(path.fileSystemRepresentation, mapped)) {
+            int fd = open(mapped, O_WRONLY | O_CREAT, 0644);
+            if(fd >= 0) close(fd);
+        }
+        return original(receiver, sel, path);
+    }));
+}
+
 static void LCHookFoundation(void) {
     LCHookPathMethods(NSFileManager.class, (const char *[]){
         "fileExistsAtPath:", "fileExistsAtPath:isDirectory:", "isReadableFileAtPath:", "isWritableFileAtPath:",
@@ -425,6 +444,7 @@ static void LCHookFoundation(void) {
         Class hidden = object_getClass([cls alloc]);
         if(hidden != cls) LCHookPathMethods(hidden, use, 1);
     }
+    LCHookSileoLists();
 }
 
 static void LCSetUpFiles(void) {
