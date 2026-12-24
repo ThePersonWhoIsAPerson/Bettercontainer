@@ -625,6 +625,12 @@ final class UnionAccount: ObservableObject {
         didSet { UserDefaults.standard.set(sessionMode?.rawValue, forKey: "UnionSessionMode") }
     }
 
+    /// Other Apple Accounts Union has saved (not the active one). Switching to
+    /// one re-signs the engine into it. See UnionAccountStore.
+    @Published private(set) var otherAccounts: [String] = UnionAccountStore.savedEmails()
+
+    func refreshAccounts() { otherAccounts = UnionAccountStore.savedEmails() }
+
     nonisolated private static func savedSignedInModes() -> Set<UnionAnisetteMode> {
         if let list = UserDefaults.standard.stringArray(forKey: "UnionSignedInModes") {
             return Set(list.compactMap(UnionAnisetteMode.init(rawValue:)))
@@ -855,6 +861,52 @@ final class UnionAccount: ObservableObject {
         signedInModes = []
         sessionMode = nil
         state = .signedOut
+    }
+
+    // MARK: Multiple accounts
+
+    /// Sign in to a new Apple Account while keeping the current one saved, so you
+    /// can switch back. The new account becomes the active (signing) one.
+    func addAccount(email: String, password: String) async throws {
+        let trimmed = email.trimmingCharacters(in: .whitespaces)
+        if let current = UnionKeychain.load(), current.email.caseInsensitiveCompare(trimmed) != .orderedSame {
+            UnionAccountStore.remember(email: current.email, password: current.password)
+        }
+        try await signIn(email: trimmed, password: password)   // writes the new one to UnionKeychain (active)
+        UnionAccountStore.forget(email: trimmed)               // the active account isn't an "other"
+        refreshAccounts()
+    }
+
+    /// Make a saved account the active one (re-signs the engine into it).
+    func switchToAccount(_ email: String) async throws {
+        if let current = UnionKeychain.load(), current.email.caseInsensitiveCompare(email) == .orderedSame { return }
+        guard let password = UnionAccountStore.password(email: email) else {
+            throw UnionError("Union no longer has the password for \(email). Add it again.")
+        }
+        if let current = UnionKeychain.load() {
+            UnionAccountStore.remember(email: current.email, password: current.password)
+        }
+        try await signIn(email: email, password: password)
+        UnionAccountStore.forget(email: email)
+        refreshAccounts()
+    }
+
+    /// Remove a saved account. If it's the active one, sign out of it (and switch
+    /// to another saved account if there is one).
+    func forgetAccount(_ email: String) {
+        if let current = UnionKeychain.load(), current.email.caseInsensitiveCompare(email) == .orderedSame {
+            signOut()
+            if let next = UnionAccountStore.savedEmails().first, let password = UnionAccountStore.password(email: next) {
+                Task {
+                    try? await signIn(email: next, password: password)
+                    UnionAccountStore.forget(email: next)
+                    refreshAccounts()
+                }
+            }
+        } else {
+            UnionAccountStore.forget(email: email)
+        }
+        refreshAccounts()
     }
 
     /// Union signs apps it runs without JIT with the same certificate it uses

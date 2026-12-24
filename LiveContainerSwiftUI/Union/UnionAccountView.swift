@@ -15,6 +15,7 @@ struct UnionAccountSection: View {
     @State private var email = ""
     @State private var password = ""
     @State private var error: String?
+    @State private var showAdd = false
     @AppStorage(UnionHomeScreen.autoRefreshKey) private var autoRefresh = true
     @AppStorage(UnionHomeScreen.autoRefreshDaysKey) private var autoRefreshDays = 2
     @AppStorage(UnionHomeScreen.refreshOnCellularKey) private var refreshOnCellular = true
@@ -88,6 +89,41 @@ struct UnionAccountSection: View {
                 Text("Union signs apps with a free Apple Account, by itself. Your password is kept in this iPhone's keychain and only sent to Apple. Union also uses this certificate for apps it runs without JIT.")
             }
 
+            if UnionKeychain.load() != nil || !account.otherAccounts.isEmpty {
+                Section {
+                    if let active = UnionKeychain.load() {
+                        HStack {
+                            Text(active.email)
+                            Spacer()
+                            Text("Active").font(.caption.weight(.semibold)).foregroundColor(.green)
+                        }
+                    }
+                    ForEach(account.otherAccounts, id: \.self) { em in
+                        Button {
+                            Task { await run { try await account.switchToAccount(em) } }
+                        } label: {
+                            HStack {
+                                Text(em).foregroundColor(.primary)
+                                Spacer()
+                                Image(systemName: "arrow.left.arrow.right").foregroundColor(.secondary)
+                            }
+                        }
+                        .disabled(account.state == .signingIn || !account.isEngineAvailable)
+                        .swipeActions {
+                            Button("Remove", role: .destructive) { account.forgetAccount(em) }
+                        }
+                    }
+                    Button { showAdd = true } label: {
+                        Label("Add Another Account", systemImage: "person.badge.plus")
+                    }
+                    .disabled(account.state == .signingIn)
+                } header: {
+                    Text("Accounts")
+                } footer: {
+                    Text("Union can hold several Apple Accounts — tap one to switch. New apps are signed with the active account. Each free account has its own weekly limit and certificates.")
+                }
+            }
+
             Section {
                 Picker("Anisette", selection: $account.anisetteMode) {
                     ForEach(UnionAnisetteMode.allCases) { Text($0.title).tag($0) }
@@ -151,11 +187,70 @@ struct UnionAccountSection: View {
                 Text("When you open Union, it re-signs anything about to expire, Union included (Union closes when it replaces itself). Refreshing Union also turns on the increased memory limit for it. Needs this iPhone paired and LocalDevVPN connected.")
             }
         }
+        .sheet(isPresented: $showAdd) { UnionAddAccountSheet() }
     }
 
     private func run(_ body: @escaping () async throws -> Void) async {
         error = nil
         do { try await body() } catch { self.error = error.localizedDescription }
+    }
+}
+
+struct UnionAddAccountSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var account = UnionAccount.shared
+    @State private var email = ""
+    @State private var password = ""
+    @State private var error: String?
+    @State private var working = false
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section {
+                    TextField("Apple Account email", text: $email)
+                        .textContentType(.username)
+                        .keyboardType(.emailAddress)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                    SecureField("Password", text: $password)
+                        .textContentType(.password)
+                } footer: {
+                    Text("Union keeps this account signed in alongside your current one so you can switch between them. The password stays in this iPhone's keychain and is only sent to Apple.")
+                }
+                if let error {
+                    Section { Text(error).foregroundColor(.orange).font(.callout) }
+                }
+            }
+            .navigationTitle("Add Account")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    if working {
+                        ProgressView()
+                    } else {
+                        Button("Add") { add() }
+                            .disabled(email.isEmpty || password.isEmpty || !account.isEngineAvailable)
+                    }
+                }
+            }
+        }
+    }
+
+    private func add() {
+        working = true
+        error = nil
+        Task {
+            do {
+                try await account.addAccount(email: email, password: password)
+                working = false
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+                working = false
+            }
+        }
     }
 }
 
