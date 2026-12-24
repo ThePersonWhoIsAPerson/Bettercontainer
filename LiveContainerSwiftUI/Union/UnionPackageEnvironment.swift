@@ -168,36 +168,17 @@ enum UnionPackageEnvironmentEval {
     }
 
     static func assess(deb info: UnionDebInfo, url: URL) -> UnionPackageAssessment {
-        let hasDylib = info.payloadPaths.contains { $0.lowercased().hasSuffix(".dylib") }
+        let c = UnionDebClassifier.classify(info)
         var a = UnionPackageAssessment(
             kind: .deb, sourceURL: url,
             identity: info.name,
-            subtitle: "Version \(info.version) · \(info.architecture)",
-            route: .inspectOnly, status: .info, headline: "")
-
-        if let app = info.appBundleName {
-            a.route = .sideloadApp
-            a.status = .supported
-            a.headline = "Contains an app (\(app)). Union can install it as a sideloaded app."
-            a.supported.append("Install \(app), re-signed with your certificate")
-            if !info.jailbreakDeps.isEmpty {
-                a.limited.append("Links jailbreak frameworks (\(info.jailbreakDeps.joined(separator: ", "))) — those features won't work")
-            }
-        } else if hasDylib {
-            a.route = .guestTweak
-            a.status = .info
-            a.headline = "Tweak package. It can only affect apps you run inside Union — not the system."
-            a.supported.append("Extract its dylib into a tweak folder and inject it into a guest app you run in Union (in the Inspector)")
-            a.limited.append("Affects only apps run inside Union — not SpringBoard, system apps, or other installed apps")
-            a.blockers.append("Hooking the system or other apps (system-wide tweak) — needs a jailbreak")
-        } else {
-            a.route = .inspectOnly
-            a.status = .info
-            a.headline = "Library or support package — nothing to install as an app."
-            a.supported.append("Inspect its contents and scripts (nothing is executed)")
-            if !info.scripts.isEmpty {
-                a.limited.append("Its maintainer scripts are listed but never run (running them needs root)")
-            }
+            subtitle: "Version \(info.version) · \(info.architecture) · \(c.category.rawValue)",
+            route: c.route, status: c.status, headline: c.headline)
+        a.supported = c.supported
+        a.limited = c.limited
+        a.blockers = c.blockers
+        if !info.scripts.isEmpty && c.category != .app {
+            a.limited.append("Maintainer scripts are listed but never run (running them needs root)")
         }
         return a
     }
@@ -259,6 +240,208 @@ enum UnionPackageInstaller {
     }
 }
 
+// MARK: - .deb classification
+
+enum UnionDebCategory: String {
+    case app = "App"
+    case tweak = "Tweak (MobileSubstrate)"
+    case framework = "Framework"
+    case library = "Library"
+    case cliTool = "Command-line tool"
+    case systemService = "System service"
+    case resources = "Resources / data"
+}
+
+struct UnionDebClassification {
+    var category: UnionDebCategory
+    var route: UnionInstallRoute
+    var status: UnionCapabilityStatus
+    var headline: String
+    var supported: [String] = []
+    var limited: [String] = []
+    var blockers: [String] = []
+}
+
+enum UnionDebClassifier {
+    static func classify(_ info: UnionDebInfo) -> UnionDebClassification {
+        let paths = info.payloadPaths.map { $0.lowercased() }
+        func anyPath(_ needles: [String]) -> Bool { paths.contains { p in needles.contains { p.contains($0) } } }
+        let hasDylib = paths.contains { $0.hasSuffix(".dylib") }
+        let hasFramework = paths.contains { $0.contains(".framework/") }
+        let hasBin = anyPath(["/usr/bin/", "/usr/local/bin/", "/usr/sbin/", "/bin/"])
+        let isSubstrate = anyPath(["/library/mobilesubstrate/", "/dynamiclibraries/", "/tweaksupport/"]) || !info.jailbreakDeps.isEmpty
+        let needsSystem = anyPath(["/library/launchdaemons/", "/library/launchagents/", "/system/library/", "/sbin/"])
+
+        if let app = info.appBundleName {
+            var c = UnionDebClassification(category: .app, route: .sideloadApp, status: .supported,
+                headline: "Contains an app (\(app)). Union installs it as a sideloaded app.")
+            c.supported.append("Install \(app), re-signed with your certificate")
+            if !info.jailbreakDeps.isEmpty {
+                c.limited.append("Links jailbreak frameworks (\(info.jailbreakDeps.joined(separator: ", "))) — those features won't work")
+            }
+            return c
+        }
+        if needsSystem {
+            var c = UnionDebClassification(category: .systemService, route: .unsupported, status: .restricted,
+                headline: "Installs system daemons or writes system locations. That needs root — a jailbreak.")
+            c.blockers.append("Runs as a system service / writes system files — unavailable without a jailbreak")
+            c.supported.append("Inspect its contents (nothing is executed)")
+            return c
+        }
+        if isSubstrate && (hasDylib || hasFramework) {
+            var c = UnionDebClassification(category: .tweak, route: .guestTweak, status: .info,
+                headline: "Tweak. Union can inject it into an app you run inside Union — userspace, not system-wide.")
+            c.supported.append("Add it as a guest tweak, then assign the folder to an app you run in Union")
+            c.limited.append("Affects only apps run inside Union — not SpringBoard, other installed apps, or the system")
+            c.blockers.append("System-wide hooking (every app / SpringBoard) — needs a jailbreak")
+            return c
+        }
+        if hasFramework {
+            var c = UnionDebClassification(category: .framework, route: .guestTweak, status: .info,
+                headline: "Framework package. It can be loaded into an app you run inside Union.")
+            c.supported.append("Add it as a guest tweak/framework, then assign the folder to an app you run in Union")
+            c.limited.append("Only apps run inside Union can load it")
+            return c
+        }
+        if hasDylib {
+            var c = UnionDebClassification(category: .library, route: .inspectOnly, status: .info,
+                headline: "Library package — provides libraries other packages link against.")
+            c.supported.append("Union bundles required libraries into an app automatically when installing an app that needs them")
+            c.limited.append("Nothing to launch on its own")
+            return c
+        }
+        if hasBin {
+            var c = UnionDebClassification(category: .cliTool, route: .unsupported, status: .restricted,
+                headline: "Command-line tool. There is no shell or root in Union's sandbox to run it.")
+            c.blockers.append("Running system command-line tools needs a shell + root — a jailbreak")
+            c.supported.append("Inspect its contents")
+            return c
+        }
+        var c = UnionDebClassification(category: .resources, route: .inspectOnly, status: .info,
+            headline: "Resources or data only — nothing executable to install.")
+        c.supported.append("Inspect its contents")
+        return c
+    }
+}
+
+// MARK: - Guest-tweak install (into TweakLoader's folder)
+
+struct UnionTweakInstallResult {
+    var folderName: String
+    var dylibs: [String] = []
+    var frameworks: [String] = []
+    var warnings: [String] = []       // arch / dependency problems that may stop it loading
+    var dependencyNotes: [String] = []
+    var signerAvailable = false
+}
+
+enum UnionDebTweakInstaller {
+    /// Extracts a tweak/framework .deb's injectable code into a new folder under
+    /// Union's global Tweaks directory (the exact place TweakLoader reads), patches
+    /// each Mach-O's rpath so CydiaSubstrate resolves, registers the folder so it
+    /// can be assigned to a guest app, and validates arch/deps/signer. Returns a
+    /// detailed result. It does NOT claim the tweak loaded — TweakLoader reports
+    /// that at launch (an "Loaded tweak" log line, or a failure alert in the app).
+    static func install(fromDeb url: URL) throws -> UnionTweakInstallResult {
+        let files = try UnionDebInspector.extractDataFiles(fromDeb: url)
+        let dylibFiles = files.filter { $0.key.lowercased().hasSuffix(".dylib") && !$0.key.lowercased().contains(".framework/") }
+        let frameworkFiles = files.filter { $0.key.range(of: ".framework/", options: .caseInsensitive) != nil }
+        guard !dylibFiles.isEmpty || !frameworkFiles.isEmpty else {
+            throw NSError(domain: "Union", code: 20, userInfo: [NSLocalizedDescriptionKey:
+                "This package has no dynamic library or framework to inject."])
+        }
+
+        let fm = FileManager.default
+        let root = LCPath.tweakPath
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        var base = ((try? UnionDebInspector.inspect(url: url))?.name).flatMap { $0 == "(unknown)" ? nil : $0 }
+            ?? url.deletingPathExtension().lastPathComponent
+        base = base.replacingOccurrences(of: "/", with: "-")
+        if base.isEmpty { base = "Tweak" }
+        var dest = root.appendingPathComponent(base)
+        var n = 2
+        while fm.fileExists(atPath: dest.path) { dest = root.appendingPathComponent("\(base) \(n)"); n += 1 }
+        try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+
+        func patchRPath(_ fileURL: URL) {
+            LCParseMachO((fileURL.path as NSString).utf8String, false) { path, header, _, _, _ in
+                LCPatchAddRPath(path, header)
+            }
+        }
+
+        let deviceArch = UnionDeviceEnvironment.architecture()
+        var result = UnionTweakInstallResult(folderName: dest.lastPathComponent)
+        var bundledBinaryNames = Set<String>()   // what this package ships, to resolve its own deps
+        var linkedDeps = Set<String>()
+
+        func validateMachO(_ data: Data, label: String) {
+            let macho = UnionMachO.parse([UInt8](data))
+            if !macho.archs.isEmpty,
+               !macho.archs.contains("arm64"), !macho.archs.contains("arm64e") {
+                result.warnings.append("\(label): built for \(macho.archs.joined(separator: ", ")) — this device is \(deviceArch), so it won't load")
+            } else if deviceArch == "arm64", macho.archs == ["arm64e"] {
+                result.warnings.append("\(label): arm64e-only — may not load on this arm64 device")
+            }
+            for dep in macho.dylibs { linkedDeps.insert(dep) }
+        }
+
+        // top-level dylibs → flat in the folder
+        for (path, data) in dylibFiles {
+            let name = (path as NSString).lastPathComponent
+            let fileURL = dest.appendingPathComponent(name)
+            try data.write(to: fileURL)
+            patchRPath(fileURL)
+            validateMachO(data, label: name)
+            result.dylibs.append(name)
+            bundledBinaryNames.insert(name.lowercased())
+        }
+        // frameworks → rebuild each X.framework/ subtree
+        for (path, data) in frameworkFiles {
+            guard let r = path.range(of: ".framework/", options: .caseInsensitive) else { continue }
+            let frameworkName = (String(path[..<r.lowerBound]) + ".framework" as NSString).lastPathComponent
+            let rel = String(path[r.upperBound...])
+            if rel.isEmpty || rel.hasPrefix("/") || rel.components(separatedBy: "/").contains("..") { continue }
+            let fwRoot = dest.appendingPathComponent(frameworkName, isDirectory: true)
+            let fileURL = fwRoot.appendingPathComponent(rel)
+            try fm.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: fileURL)
+            if !result.frameworks.contains(frameworkName) { result.frameworks.append(frameworkName) }
+            bundledBinaryNames.insert(frameworkName.lowercased())
+            // the framework's binary is named after the framework, no extension
+            let binName = (frameworkName as NSString).deletingPathExtension
+            if fileURL.lastPathComponent == binName {
+                patchRPath(fileURL)
+                validateMachO(data, label: frameworkName)
+            }
+        }
+
+        // Dependency notes: flag linked libraries that are neither system nor the
+        // CydiaSubstrate shim nor shipped in this package.
+        for dep in linkedDeps.sorted() {
+            let low = dep.lowercased()
+            if low.hasPrefix("/usr/lib/") || low.hasPrefix("/system/") || low.hasPrefix("@rpath/")
+                || low.contains("substrate") || low.contains("substitute") || low.contains("libhooker")
+                || low.contains("ellekit") { continue }
+            let depName = (dep as NSString).lastPathComponent.lowercased()
+            if bundledBinaryNames.contains(depName) { continue }
+            result.dependencyNotes.append("Links \(dep) — if that isn't a system library, install its package too or it won't load")
+        }
+
+        result.signerAvailable = LCSharedUtils.certificatePassword() != nil
+        if !result.signerAvailable {
+            result.warnings.append("No signing certificate set — tweaks must be signed before a guest app can load them. Import a certificate in Union first.")
+        }
+
+        let finalName = result.folderName
+        DispatchQueue.main.async {
+            if !DataManager.shared.model.tweakFolderNames.contains(finalName) {
+                DataManager.shared.model.tweakFolderNames.append(finalName)
+            }
+        }
+        return result
+    }
+}
+
 // MARK: - UI
 
 struct UnionPackagesView: View {
@@ -267,6 +450,7 @@ struct UnionPackagesView: View {
     @State private var picking = false
     @State private var busy = false
     @State private var error: String?
+    @State private var notice: String?
     @State private var shareURL: URL?
 
     private var importTypes: [UTType] {
@@ -314,6 +498,9 @@ struct UnionPackagesView: View {
                 .disabled(busy)
                 if let error {
                     Text(error).font(.callout).foregroundStyle(.red)
+                }
+                if let notice {
+                    Text(notice).font(.callout).foregroundStyle(.secondary)
                 }
             } footer: {
                 Text("Union inspects the package, then tells you exactly what will work on this device and installs it through the right mechanism.")
@@ -363,18 +550,33 @@ struct UnionPackagesView: View {
             Label(s, systemImage: "xmark.circle").font(.callout).foregroundStyle(.red)
         }
 
-        if item.route.canInstallHere {
+        switch item.route {
+        case .sideloadApp:
             Button {
                 installItem(item)
             } label: {
-                Label(busy ? "Working…" : item.route.actionLabel, systemImage: "square.and.arrow.down.on.square")
+                Label(busy ? "Working…" : "Install", systemImage: "square.and.arrow.down.on.square")
             }
             .disabled(busy)
-        } else if item.kind == .deb {
+        case .guestTweak:
+            Button {
+                addGuestTweak(item)
+            } label: {
+                Label(busy ? "Working…" : "Add as guest tweak", systemImage: "arrow.down.doc")
+            }
+            .disabled(busy)
             NavigationLink {
                 UnionDebInspectorView(preloadURL: item.sourceURL)
             } label: {
                 Label("Open in Inspector", systemImage: "magnifyingglass")
+            }
+        default:
+            if item.kind == .deb {
+                NavigationLink {
+                    UnionDebInspectorView(preloadURL: item.sourceURL)
+                } label: {
+                    Label("Open in Inspector", systemImage: "magnifyingglass")
+                }
             }
         }
 
@@ -429,8 +631,35 @@ struct UnionPackagesView: View {
         do {
             try UnionPackageInstaller.install(item.sourceURL)
             // Installs run as Home Screen tasks; the user watches progress there.
+            notice = "Installing “\(item.identity)” — watch progress on the Home Screen."
         } catch {
             self.error = error.localizedDescription
+        }
+    }
+
+    private func addGuestTweak(_ item: UnionPackageAssessment) {
+        busy = true; error = nil; notice = nil
+        let src = item.sourceURL
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let r = try UnionDebTweakInstaller.install(fromDeb: src)
+                let libs = r.dylibs + r.frameworks
+                var msg = "Added tweak folder “\(r.folderName)”"
+                if !libs.isEmpty { msg += " with \(libs.joined(separator: ", "))" }
+                msg += ".\n\nAssign it: open an app you run in Union → its settings → Tweak folder → “\(r.folderName)”. TweakLoader injects it when that app launches — watch for a “Loaded tweak” log line, or a failure alert inside the app. (Copying is not loading; the app confirms the load at launch.)"
+                if !r.signerAvailable { /* already in warnings */ }
+                if !r.warnings.isEmpty { msg += "\n\n⚠︎ " + r.warnings.joined(separator: "\n⚠︎ ") }
+                if !r.dependencyNotes.isEmpty { msg += "\n\n" + r.dependencyNotes.joined(separator: "\n") }
+                DispatchQueue.main.async {
+                    notice = msg
+                    busy = false
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.error = error.localizedDescription
+                    busy = false
+                }
+            }
         }
     }
 
