@@ -58,7 +58,7 @@ struct UnionCompatibility {
         // For this one, false is what asks to run without a container.
         let noContainer = (entitlements["com.apple.private.security.container-required"] as? Bool) == false
         if noContainer || asks(["com.apple.private.security.no-sandbox", "com.apple.private.security.no-container"],
-                               prefixes: ["com.apple.private.security.storage.", "com.apple.security.exception.files."]) {
+                               prefixes: ["com.apple.private.security.storage.", "com.apple.private.security.storage-exempt.", "com.apple.security.exception.files."]) {
             result.unavailable.append("Opening files outside the app")
         }
         if asks(["platform-application", "com.apple.private.persona-mgmt"]) {
@@ -69,6 +69,18 @@ struct UnionCompatibility {
         }
         if asks(["task_for_pid-allow", "com.apple.system-task-ports"], prefixes: ["com.apple.system-task-ports."]) {
             result.unavailable.append("Reading or changing other running apps")
+        }
+        if asks(["proc_info-allow"]) {
+            result.unavailable.append("Seeing details about other running apps")
+        }
+        if asks(["com.apple.springboard.launchapplications"]) {
+            result.unavailable.append("Opening other apps by itself")
+        }
+        if asks(["com.apple.springboard.CFUserNotification"]) {
+            result.unavailable.append("Showing system-style pop-ups")
+        }
+        if asks(["com.apple.security.exception.iokit-user-client-class"]) {
+            result.unavailable.append("Talking directly to some hardware, such as graphics")
         }
         if asks([], prefixes: ["com.apple.private.tcc."]) {
             result.unavailable.append("Using private data without asking you first")
