@@ -10,6 +10,7 @@
 import Foundation
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// The switch in an app's settings. Read by the app when it starts.
 struct UnionStandInsSection: View {
@@ -26,12 +27,52 @@ struct UnionStandInsSection: View {
         }
     }
 
+    @State private var choosingFolder = false
+
+    private var folderName: String? {
+        model.appInfo.info()?["UnionRealFolderName"] as? String
+    }
+
+    private func setFolder(_ result: Result<URL, Error>) {
+        guard case .success(let url) = result else { return }
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        guard let bookmark = LCUtils.bookmark(for: url) else { return }
+        model.objectWillChange.send()
+        model.appInfo.info()?["UnionRealFolderBookmark"] = bookmark
+        model.appInfo.info()?["UnionRealFolderName"] = url.lastPathComponent
+        model.appInfo.save()
+    }
+
+    private func clearFolder() {
+        model.objectWillChange.send()
+        model.appInfo.info()?["UnionRealFolderBookmark"] = nil
+        model.appInfo.info()?["UnionRealFolderName"] = nil
+        model.appInfo.save()
+    }
+
     var body: some View {
         Section {
             Toggle("Stand in for system access", isOn: isOn)
             NavigationLink("Stand-In Log") { UnionStandInLogView(folder: model.appInfo.relativeBundlePath) }
+
+            Button {
+                choosingFolder = true
+            } label: {
+                HStack {
+                    Text("Real Folder")
+                    Spacer()
+                    Text(folderName ?? "None").foregroundStyle(.secondary)
+                }
+            }
+            if folderName != nil {
+                Button("Clear Real Folder", role: .destructive) { clearFolder() }
+            }
         } footer: {
-            Text("For apps made to run with system permissions. Files the app can't reach lead to “System Files” in its own Documents folder, installs go through Union, and it can see which apps are on this iPhone. It gets no real system access. Reopen the app after changing this.")
+            Text("For apps made to run with system permissions. Files the app can't reach lead to “System Files” in its own Documents folder, installs go through Union, and it can see which apps are on this iPhone. It gets no real system access. Reopen the app after changing this.\n\nReal Folder: pick a folder in Files and the app can read and write its real files, at “System Files/Shared” and at the folder's own path.")
+        }
+        .fileImporter(isPresented: $choosingFolder, allowedContentTypes: [.folder]) { result in
+            setFolder(result)
         }
     }
 }

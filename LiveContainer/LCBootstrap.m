@@ -506,7 +506,21 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
             }
         }
     }
-    
+
+    // Union: a real folder the user picked in Files (App settings → Real Folder).
+    // Resolve and open it so the guest app's stand-ins can reach the real files.
+    NSData* unionFolderBookmark = guestAppInfo[@"UnionRealFolderBookmark"];
+    if([unionFolderBookmark isKindOfClass:NSData.class]) {
+        NSError* folderErr = nil;
+        BOOL folderStale = NO;
+        NSURL* folderURL = [NSURL URLByResolvingBookmarkData:unionFolderBookmark options:0 relativeToURL:nil bookmarkDataIsStale:&folderStale error:&folderErr];
+        if(folderURL && [folderURL startAccessingSecurityScopedResource]) {
+            setenv("UNION_REAL_FOLDER", folderURL.path.fileSystemRepresentation, 1);
+        } else {
+            NSLog(@"[Union] couldn't open the picked folder: %@", folderErr.localizedDescription);
+        }
+    }
+
     if(isSideStore) {
         if(isLiveProcess) {
             newHomePath = [lcUserDefaults stringForKey:@"specifiedSideStoreContainerPath"];;

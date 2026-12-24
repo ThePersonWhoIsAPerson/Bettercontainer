@@ -14,6 +14,17 @@
 //  - Installing: the .ipa is handed to Union, which asks, signs and installs.
 //  - Entitlement checks: the app is told it has what it was made with. That
 //    only gets it past its own checks. iOS still decides what it can do.
+//  - Other running apps: the app sees only itself and the apps Union knows.
+//    The real process list is never touched.
+//  - Hardware (IOKit): direct hardware calls fail cleanly instead of closing
+//    the app. No real hardware access is given.
+//  - Private data (TCC): protected-data checks are answered "ask the user", so
+//    the app keeps running and iOS still prompts before any real access.
+//  - Picked folder: a real folder the user chose in Files is made reachable at
+//    its own path and at "System Files/Shared".
+//
+//  None of these give real system access. They only keep more apps from
+//  crashing at launch.
 //
 //  Install links (itms-services://, sidestore://install...) are offered to
 //  Union for every app.
@@ -25,8 +36,11 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <limits.h>
+#include <mach/mach.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -308,6 +322,26 @@ static void LCSetUpFiles(void) {
     LCStandInLog("%sfiles: System Files folder is ready (%d folders couldn't be made)", failed ? "FAILED " : "OK ", failed);
     LCHookFoundation();
     LCHookFileFunctions();
+}
+
+// A real folder the user picked in Files. Union resolves its security-scoped
+// bookmark before the app starts (LCBootstrap.m) and leaves the path here. It
+// stays reachable at its real path, so the file hooks don't redirect it, and
+// it is linked at "System Files/Shared" so apps have a known place to look.
+static void LCSetUpPickedFolder(void) {
+    const char *picked = getenv("UNION_REAL_FOLDER");
+    if(!picked || !picked[0]) return;
+    LCAddOwnFolder(picked);
+    if(LCFakeRoot[0]) {
+        char link[PATH_MAX];
+        if(snprintf(link, sizeof(link), "%s/Shared", LCFakeRoot) < (int)sizeof(link)) {
+            unlink(link);
+            int made = symlink(picked, link);
+            LCStandInLog("%spicked folder: %s reachable (also at System Files/Shared)", made == 0 ? "OK " : "", picked);
+            return;
+        }
+    }
+    LCStandInLog("OK picked folder: %s reachable", picked);
 }
 
 #pragma mark - App list
@@ -598,6 +632,101 @@ BOOL LCHandleInstallLink(NSURL *url, void (^completion)(BOOL)) {
     return YES;
 }
 
+#pragma mark - Other running apps
+
+// Apps with "proc_info-allow" expect to list running processes. Union never
+// touches the real process list: the app is shown only itself. (Which apps are
+// installed is answered separately by the app-list stand-in above.)
+
+static int LCProc_listpids(uint32_t type, uint32_t typeinfo, void *buffer, int buffersize) {
+    LCStandInLogOnce("proc_listpids", "Other apps: process list asked, showed only this app");
+    if(!buffer || buffersize <= 0) return (int)sizeof(pid_t);
+    if(buffersize < (int)sizeof(pid_t)) { errno = ENOMEM; return -1; }
+    *(pid_t *)buffer = getpid();
+    return (int)sizeof(pid_t);
+}
+
+static int LCProc_listallpids(void *buffer, int buffersize) {
+    return LCProc_listpids(0, 0, buffer, buffersize);
+}
+
+static void LCSetUpProcessList(void) {
+    LCReplaceFunction(proc_listpids, LCProc_listpids);
+    LCReplaceFunction(proc_listallpids, LCProc_listallpids);
+    LCStandInLog("OK other running apps: the app will see only itself (no real process list)");
+}
+
+#pragma mark - Hardware
+
+// Apps with an IOKit exception expect to talk to hardware directly. iOS denies
+// that to a normally signed app. Union makes the calls fail cleanly so the app
+// can carry on instead of closing. No real hardware access is given.
+
+#ifndef kIOReturnNotPermitted
+#define kIOReturnNotPermitted 0xe00002e2
+#endif
+
+static mach_port_t LCIOServiceGetMatchingService(mach_port_t main, CFDictionaryRef match) {
+    if(match) CFRelease(match); // this call consumes one reference to `match`
+    LCStandInLogOnce("IOServiceGetMatchingService", "Hardware: a service was asked for, answered none");
+    return MACH_PORT_NULL;
+}
+
+static kern_return_t LCIOServiceGetMatchingServices(mach_port_t main, CFDictionaryRef match, mach_port_t *existing) {
+    if(match) CFRelease(match);
+    if(existing) *existing = MACH_PORT_NULL;
+    LCStandInLogOnce("IOServiceGetMatchingServices", "Hardware: services were asked for, answered none");
+    return kIOReturnNotPermitted;
+}
+
+static kern_return_t LCIOServiceOpen(mach_port_t service, mach_port_t owner, uint32_t type, mach_port_t *connect) {
+    if(connect) *connect = MACH_PORT_NULL;
+    LCStandInLogOnce("IOServiceOpen", "Hardware: open refused cleanly (no real access)");
+    return kIOReturnNotPermitted;
+}
+
+static void LCSetUpHardware(void) {
+    void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+    if(!iokit) {
+        LCStandInLog("Note hardware: IOKit isn't loaded, nothing to stand in for");
+        return;
+    }
+    void *matching = dlsym(iokit, "IOServiceGetMatchingService");
+    void *matchings = dlsym(iokit, "IOServiceGetMatchingServices");
+    void *serviceOpen = dlsym(iokit, "IOServiceOpen");
+    if(matching) LCReplaceFunction(matching, LCIOServiceGetMatchingService);
+    if(matchings) LCReplaceFunction(matchings, LCIOServiceGetMatchingServices);
+    if(serviceOpen) LCReplaceFunction(serviceOpen, LCIOServiceOpen);
+    LCStandInLog("%shardware: direct hardware calls fail cleanly (no real access)", matching || serviceOpen ? "OK " : "FAILED ");
+}
+
+#pragma mark - Private data
+
+// Apps with a private "com.apple.private.tcc.*" entitlement expect to reach
+// protected data (contacts, photos, location, ...) without the usual prompt.
+// Union can't give that. It answers the quiet pre-check with "not determined"
+// so the app doesn't crash and then goes through iOS's normal request, which
+// still shows the user the real prompt before any access.
+
+// 0 = granted, 1 = denied, 2 = not determined.
+static int64_t LCTCCPreflight(CFStringRef service, CFDictionaryRef options) {
+    char name[128] = "a service";
+    if(service) CFStringGetCString(service, name, sizeof(name), kCFStringEncodingUTF8);
+    LCStandInLogOnce(name, "Private data: %s checked, answered 'not determined' (iOS still asks)", name);
+    return 2;
+}
+
+static void LCSetUpPrivateData(void) {
+    void *tcc = dlopen("/System/Library/PrivateFrameworks/TCC.framework/TCC", RTLD_LAZY);
+    void *preflight = tcc ? dlsym(tcc, "TCCAccessPreflight") : NULL;
+    if(preflight) {
+        LCReplaceFunction(preflight, LCTCCPreflight);
+        LCStandInLog("OK private data: protected-data checks answered 'ask the user' (no real access)");
+    } else {
+        LCStandInLog("Note private data: no TCC pre-check to stand in for");
+    }
+}
+
 #pragma mark - Entitlement checks
 
 static CFTypeRef (*LCOrigEntitlement)(CFTypeRef, CFStringRef, CFErrorRef *);
@@ -625,8 +754,12 @@ static void LCSystemStandInsInit(void) {
                  [NSString stringWithFormat:@"%@", info[@"CFBundleShortVersionString"]].UTF8String,
                  UIDevice.currentDevice.systemVersion.UTF8String, NSUserDefaults.isLiveProcess ? "multitask" : "full screen");
     LCSetUpFiles();
+    LCSetUpPickedFolder();
     LCSetUpAppList();
+    LCSetUpProcessList();
+    LCSetUpHardware();
     LCSetUpInstalling();
+    LCSetUpPrivateData();
     LCSetUpEntitlements();
     LCStandInLog("Setup finished, the app starts now");
 }

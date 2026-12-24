@@ -36,6 +36,7 @@ struct UnionCompatibility {
         }
         if needsStandIns {
             text += "\n\nThis app will also be able to see which apps are on your iPhone. You can turn this off in its settings."
+            text += "\n\nApps running inside Union may be able to access data belonging to other apps inside Union."
         }
         if wantsJIT {
             text += "\n\nIt also asks for JIT. You can turn that on in the app's settings after installing."
@@ -92,7 +93,8 @@ struct UnionCompatibility {
             result.unavailable.append("Reading or changing other running apps")
         }
         if asks(["proc_info-allow"]) {
-            result.unavailable.append("Seeing details about other running apps")
+            result.limited.append("Seeing other running apps: the app sees only itself and the apps in Union")
+            result.needsStandIns = true
         }
         // Union has its own version of these two (TweakLoader/SystemAppSubstitutes.m).
         if asks(["com.apple.springboard.launchapplications"]) {
@@ -102,10 +104,12 @@ struct UnionCompatibility {
             result.limited.append("System-style pop-ups: shown inside the app")
         }
         if asks(["com.apple.security.exception.iokit-user-client-class"]) {
-            result.unavailable.append("Talking directly to some hardware, such as graphics")
+            result.limited.append("Talking to hardware directly: the calls fail cleanly instead of closing the app")
+            result.needsStandIns = true
         }
         if asks([], prefixes: ["com.apple.private.tcc."]) {
-            result.unavailable.append("Using private data without asking you first")
+            result.limited.append("Using private data: the app is told it has none, and iOS still asks you first")
+            result.needsStandIns = true
         }
         result.wantsJIT = asks(["dynamic-codesigning"])
         return result
