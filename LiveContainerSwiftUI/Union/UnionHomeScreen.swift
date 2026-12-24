@@ -225,30 +225,73 @@ final class UnionHomeScreen: ObservableObject {
     }
 
     /// Signs `ipa` for this iPhone and installs it; keeps the .ipa for refreshes.
-    private func signAndInstall(ipa: URL, task: UUID, sourceURL: String?, keepOriginal: Bool = true, manageCellular: Bool = true) async throws {
-        update(task, "Signing in…", 0.3)
-        try await UnionAccount.shared.signInSilentlyIfNeeded()
-        update(task, "Connecting to this iPhone…", 0.35)
-        // Union: on cellular, iOS blocks the LocalDevVPN tunnel to this iPhone
-        // while mobile data is on, so reaching lockdownd fails ("device socket io
-        // failed"). Turn mobile data off briefly with the user's shortcut — the
-        // same path JIT uses — and restore it on any exit. On Wi-Fi this is just a
-        // quick reachability check; refreshAll manages this once for the batch.
+    // This iPhone's UDID is stable, so cache it. Signing (register + sign) can then
+    // run with mobile data ON without first reaching the device over the tunnel —
+    // which on cellular needs data OFF. Only the very first run has to read it live.
+    private static let cachedUDIDKey = "UnionCachedDeviceUDID"
+    private static let cachedNameKey = "UnionCachedDeviceName"
+    static func cachedDevice() -> (udid: String, name: String)? {
+        let d = UserDefaults.standard
+        guard let udid = d.string(forKey: cachedUDIDKey), !udid.isEmpty else { return nil }
+        return (udid, d.string(forKey: cachedNameKey) ?? "iPhone")
+    }
+    static func cacheDevice(_ device: (udid: String, name: String)) {
+        let d = UserDefaults.standard
+        d.set(device.udid, forKey: cachedUDIDKey)
+        d.set(device.name, forKey: cachedNameKey)
+    }
+
+    /// Resolve this iPhone's UDID/name. Uses the cached value when present so no
+    /// tunnel is needed (lets signing keep mobile data on). Only the first time
+    /// does it reach the device, briefly flipping mobile data off on cellular and
+    /// restoring it before returning, so the caller is back online to sign.
+    private func deviceIdentity(task: UUID, manageCellular: Bool) async throws -> (udid: String, name: String) {
+        if let cached = Self.cachedDevice() { return cached }
+        update(task, "Reaching this iPhone…", 0.35)
         var turnedDataOff = false
         if manageCellular {
             turnedDataOff = try await LCBuiltInJIT.ensureDeviceReachable { message in
                 DispatchQueue.main.async { MainActor.assumeIsolated { UnionHomeScreen.shared.update(task, message, 0.35) } }
             }
         }
-        let restoreData = turnedDataOff
-        defer { if restoreData { Task { await LCBuiltInJIT.restoreCellular { _ in } } } }
+        do {
+            let device: (udid: String, name: String) = try await withCheckedThrowingContinuation { continuation in
+                UnionAccount.queue.async {
+                    do { continuation.resume(returning: try UnionDevice.info()) }
+                    catch { continuation.resume(throwing: error) }
+                }
+            }
+            Self.cacheDevice(device)
+            if turnedDataOff { await LCBuiltInJIT.restoreCellular { _ in } }
+            return device
+        } catch {
+            if turnedDataOff { await LCBuiltInJIT.restoreCellular { _ in } }
+            throw error
+        }
+    }
+
+    private func signAndInstall(ipa: URL, task: UUID, sourceURL: String?, keepOriginal: Bool = true, manageCellular: Bool = true) async throws {
+        // Union: on cellular, iOS blocks the LocalDevVPN tunnel to this iPhone while
+        // mobile data is on, but Apple's developer API (register + sign) needs the
+        // internet. They can't both be satisfied at once, so phase it:
+        //   1. Sign in + register + sign   → mobile data ON  (talks to Apple).
+        //   2. Install over the tunnel      → mobile data OFF (talks to the device).
+        // The device UDID is cached so step 1 doesn't need the tunnel after the
+        // first run. ensureDeviceReachable/restoreCellular are the same shortcuts
+        // JIT uses; on Wi-Fi they're no-ops.
+        update(task, "Signing in…", 0.3)
+        try await UnionAccount.shared.signInSilentlyIfNeeded()
         let account = UnionAccount.shared
+
+        // Device identity (prefer cache so signing can keep mobile data on).
+        let device = try await deviceIdentity(task: task, manageCellular: manageCellular)
+
+        // Register + sign: Apple developer API, needs the internet (data ON).
+        update(task, "Signing…", 0.4)
         let signed: URL = try await withCheckedThrowingContinuation { continuation in
             UnionAccount.queue.async {
                 do {
-                    let device = try UnionDevice.info()
                     try account.registerDevice(udid: device.udid, name: device.name)
-                    DispatchQueue.main.async { MainActor.assumeIsolated { UnionHomeScreen.shared.update(task, "Signing…", 0.4) } }
                     let app = try account.sign(app: ipa, udid: device.udid) { value in
                         DispatchQueue.main.async { MainActor.assumeIsolated { UnionHomeScreen.shared.update(task, "Signing…", 0.4 + value * 0.3) } }
                     }
@@ -273,19 +316,32 @@ final class UnionHomeScreen: ObservableObject {
             icons[bundleID] = icon
         }
 
+        // Install over the device tunnel: needs mobile data OFF on cellular.
         update(task, "Installing…", 0.7)
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            UnionAccount.queue.async {
-                do {
-                    try UnionDevice.install(app: signed) { value in
-                        DispatchQueue.main.async { MainActor.assumeIsolated { UnionHomeScreen.shared.update(task, "Installing…", 0.7 + value * 0.3) } }
-                    }
-                    continuation.resume()
-                } catch {
-                    continuation.resume(throwing: error)
-                }
+        var turnedDataOff = false
+        if manageCellular {
+            turnedDataOff = try await LCBuiltInJIT.ensureDeviceReachable { message in
+                DispatchQueue.main.async { MainActor.assumeIsolated { UnionHomeScreen.shared.update(task, message, 0.7) } }
             }
         }
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                UnionAccount.queue.async {
+                    do {
+                        try UnionDevice.install(app: signed) { value in
+                            DispatchQueue.main.async { MainActor.assumeIsolated { UnionHomeScreen.shared.update(task, "Installing…", 0.7 + value * 0.3) } }
+                        }
+                        continuation.resume()
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } catch {
+            if turnedDataOff { await LCBuiltInJIT.restoreCellular { _ in } }
+            throw error
+        }
+        if turnedDataOff { await LCBuiltInJIT.restoreCellular { _ in } }
 
         if keepOriginal {
             let kept = Self.originals.appendingPathComponent("\(original).ipa")
@@ -345,20 +401,12 @@ final class UnionHomeScreen: ObservableObject {
 
     func refreshAll() async {
         lastError = nil
-        // Union: reach the device once for the whole batch. On cellular this turns
-        // mobile data off (via the user's shortcut) until all apps are done, so we
-        // don't toggle it once per app.
-        var turnedDataOff = false
-        do {
-            turnedDataOff = try await LCBuiltInJIT.ensureDeviceReachable { _ in }
-        } catch {
-            lastError = error.localizedDescription
-            return
-        }
+        // Each app phases its own network: sign with mobile data on (Apple API),
+        // install with it off (device tunnel). The device UDID is cached after the
+        // first app, so from then on only the install step flips mobile data.
         for app in apps {
-            do { try await refresh(app, manageCellular: false) } catch { lastError = "\(app.name): \(error.localizedDescription)" }
+            do { try await refresh(app, manageCellular: true) } catch { lastError = "\(app.name): \(error.localizedDescription)" }
         }
-        if turnedDataOff { await LCBuiltInJIT.restoreCellular { _ in } }
     }
 
     // MARK: Union itself
