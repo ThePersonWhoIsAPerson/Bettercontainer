@@ -1215,6 +1215,12 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         }
         openNavigationView(view: AnyView(UnionDebInspectorView(preloadURL: tmp, onInstallIPA: { payloadURL in
             Task {
+                // Return to the app list first: installIpaFile's compatibility/replace
+                // alerts are bound to that view and can't present under the pushed
+                // inspector, which would make the install stall silently.
+                isNavigationActive = false
+                navigateTo = nil
+                try? await Task.sleep(nanoseconds: 500_000_000)
                 self.installprogressVisible = true
                 do {
                     try await installIpaFile(payloadURL, extractedPayload: payloadURL)
