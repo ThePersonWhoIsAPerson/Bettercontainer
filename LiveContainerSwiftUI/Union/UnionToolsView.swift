@@ -64,6 +64,14 @@ struct UnionCertificatesView: View {
             UnionCertBackupSection()
 
             Section {
+                NavigationLink {
+                    UnionCertDiagnosticsView()
+                } label: {
+                    Label("Certificate Diagnostics", systemImage: "stethoscope")
+                }
+            }
+
+            Section {
                 UnionLoader(loading: loading, error: error, isEmpty: certificates.isEmpty,
                             emptyText: "No development certificates.") {
                     ForEach(certificates.indices, id: \.self) { index in
