@@ -225,10 +225,23 @@ final class UnionHomeScreen: ObservableObject {
     }
 
     /// Signs `ipa` for this iPhone and installs it; keeps the .ipa for refreshes.
-    private func signAndInstall(ipa: URL, task: UUID, sourceURL: String?, keepOriginal: Bool = true) async throws {
+    private func signAndInstall(ipa: URL, task: UUID, sourceURL: String?, keepOriginal: Bool = true, manageCellular: Bool = true) async throws {
         update(task, "Signing in…", 0.3)
         try await UnionAccount.shared.signInSilentlyIfNeeded()
         update(task, "Connecting to this iPhone…", 0.35)
+        // Union: on cellular, iOS blocks the LocalDevVPN tunnel to this iPhone
+        // while mobile data is on, so reaching lockdownd fails ("device socket io
+        // failed"). Turn mobile data off briefly with the user's shortcut — the
+        // same path JIT uses — and restore it on any exit. On Wi-Fi this is just a
+        // quick reachability check; refreshAll manages this once for the batch.
+        var turnedDataOff = false
+        if manageCellular {
+            turnedDataOff = try await LCBuiltInJIT.ensureDeviceReachable { message in
+                DispatchQueue.main.async { MainActor.assumeIsolated { UnionHomeScreen.shared.update(task, message, 0.35) } }
+            }
+        }
+        let restoreData = turnedDataOff
+        defer { if restoreData { Task { await LCBuiltInJIT.restoreCellular { _ in } } } }
         let account = UnionAccount.shared
         let signed: URL = try await withCheckedThrowingContinuation { continuation in
             UnionAccount.queue.async {
@@ -315,7 +328,7 @@ final class UnionHomeScreen: ObservableObject {
 
     // MARK: Refresh
 
-    func refresh(_ app: UnionHomeScreenApp) async throws {
+    func refresh(_ app: UnionHomeScreenApp, manageCellular: Bool = true) async throws {
         let ipa = Self.originals.appendingPathComponent("\(app.originalBundleID).ipa")
         guard FileManager.default.fileExists(atPath: ipa.path) else {
             throw UnionError("Union doesn't have the original of \(app.name). Install it again from Browse.")
@@ -327,14 +340,25 @@ final class UnionHomeScreen: ObservableObject {
         let copy = Self.originals.appendingPathComponent("refresh-\(UUID().uuidString).ipa")
         try FileManager.default.copyItem(at: ipa, to: copy)
         defer { try? FileManager.default.removeItem(at: copy) }
-        try await signAndInstall(ipa: copy, task: task.id, sourceURL: app.sourceURL, keepOriginal: false)
+        try await signAndInstall(ipa: copy, task: task.id, sourceURL: app.sourceURL, keepOriginal: false, manageCellular: manageCellular)
     }
 
     func refreshAll() async {
         lastError = nil
-        for app in apps {
-            do { try await refresh(app) } catch { lastError = "\(app.name): \(error.localizedDescription)" }
+        // Union: reach the device once for the whole batch. On cellular this turns
+        // mobile data off (via the user's shortcut) until all apps are done, so we
+        // don't toggle it once per app.
+        var turnedDataOff = false
+        do {
+            turnedDataOff = try await LCBuiltInJIT.ensureDeviceReachable { _ in }
+        } catch {
+            lastError = error.localizedDescription
+            return
         }
+        for app in apps {
+            do { try await refresh(app, manageCellular: false) } catch { lastError = "\(app.name): \(error.localizedDescription)" }
+        }
+        if turnedDataOff { await LCBuiltInJIT.restoreCellular { _ in } }
     }
 
     // MARK: Union itself
