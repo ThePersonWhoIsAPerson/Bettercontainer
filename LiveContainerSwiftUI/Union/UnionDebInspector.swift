@@ -121,26 +121,27 @@ enum UnionDebInspector {
     }
 
     private static func rawInflate(_ input: [UInt8]) -> [UInt8]? {
-        var stream = compression_stream()
-        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
+        let streamPtr = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { streamPtr.deallocate() }
+        guard compression_stream_init(streamPtr, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB) == COMPRESSION_STATUS_OK else {
             return nil
         }
-        defer { compression_stream_destroy(&stream) }
+        defer { compression_stream_destroy(streamPtr) }
         let bufSize = 1 << 16
         let dst = UnsafeMutablePointer<UInt8>.allocate(capacity: bufSize)
         defer { dst.deallocate() }
         var output = [UInt8]()
         return input.withUnsafeBufferPointer { src -> [UInt8]? in
-            stream.src_ptr = src.baseAddress!
-            stream.src_size = input.count
+            streamPtr.pointee.src_ptr = src.baseAddress!
+            streamPtr.pointee.src_size = input.count
             var status = COMPRESSION_STATUS_OK
             repeat {
-                stream.dst_ptr = dst
-                stream.dst_size = bufSize
-                status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                streamPtr.pointee.dst_ptr = dst
+                streamPtr.pointee.dst_size = bufSize
+                status = compression_stream_process(streamPtr, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
                 switch status {
                 case COMPRESSION_STATUS_OK, COMPRESSION_STATUS_END:
-                    output.append(contentsOf: UnsafeBufferPointer(start: dst, count: bufSize - stream.dst_size))
+                    output.append(contentsOf: UnsafeBufferPointer(start: dst, count: bufSize - streamPtr.pointee.dst_size))
                 default:
                     return nil
                 }
