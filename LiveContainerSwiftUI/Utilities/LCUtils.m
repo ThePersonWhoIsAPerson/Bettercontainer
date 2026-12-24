@@ -412,5 +412,15 @@
     return [url bookmarkDataWithOptions:(1<<11) includingResourceValuesForKeys:0 relativeToURL:0 error:0];
 }
 
+// Zip a directory (e.g. one containing Payload/) into IPA data, using the same
+// PKZipArchiver Union uses elsewhere. Looked up at runtime so there is no
+// link-time dependency on the private class.
++ (NSData * _Nullable)zipDataForDirectory:(NSURL *)url {
+    dlopen("/System/Library/PrivateFrameworks/PassKitCore.framework/PassKitCore", RTLD_GLOBAL);
+    id archiver = [NSClassFromString(@"PKZipArchiver") new];
+    if (!archiver) return nil;
+    return [archiver zippedDataForURL:url];
+}
+
 
 @end

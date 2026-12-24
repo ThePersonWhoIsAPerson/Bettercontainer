@@ -338,9 +338,9 @@ enum UnionDebInspector {
             try? slice.write(to: dest)
         }
 
-        // Zip Payload/ into an .ipa using the same archiver Union uses elsewhere.
-        _ = dlopen("/System/Library/PrivateFrameworks/PassKitCore.framework/PassKitCore", RTLD_GLOBAL)
-        guard let zipData = PKZipArchiver().zippedData(for: work) else {
+        // Zip Payload/ into an .ipa using the same archiver Union uses elsewhere
+        // (looked up at runtime inside LCUtils, so no link-time dependency).
+        guard let zipData = LCUtils.zipData(forDirectory: work) else {
             throw NSError(domain: "Union", code: 11, userInfo: [NSLocalizedDescriptionKey: "Couldn't repackage the app bundle."])
         }
         let ipa = fm.temporaryDirectory.appendingPathComponent("\(appName).ipa")

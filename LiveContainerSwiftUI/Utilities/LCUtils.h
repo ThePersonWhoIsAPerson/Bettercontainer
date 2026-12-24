@@ -46,6 +46,7 @@ uint32_t dyld_get_sdk_version(const struct mach_header* mh);
 + (NSString *)getVersionInfo;
 + (NSString *)liveProcessBundleIdentifier;
 + (NSData*)bookmarkForURL:(NSURL*) url;
++ (NSData * _Nullable)zipDataForDirectory:(NSURL *)url;
 @end
 
 @interface NSUserDefaults(LiveContainer)
