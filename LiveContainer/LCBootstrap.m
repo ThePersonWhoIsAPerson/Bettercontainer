@@ -621,6 +621,7 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
     if(!isSideStore) {
         SecItemGuestHooksInit();
         NSFMGuestHooksInit();
+        UnionFakeJailbreakHooksInit();
         initDead10ccFix();
     }
     if(isLiveProcess) {

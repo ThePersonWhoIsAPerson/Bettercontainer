@@ -327,16 +327,21 @@ enum UnionDebInspector {
         try? fm.removeItem(at: work)
         try fm.createDirectory(at: appRoot, withIntermediateDirectories: true)
 
+        var written = 0
+        var firstWriteError: String? = nil
         for e in entries where e.isFile {
             let p = normalizePath(e.name)
             guard let rr = p.range(of: appDirPrefix) else { continue }
             let rel = String(p[rr.upperBound...])
-            if rel.isEmpty { continue }
+            // zip-slip guard WITHOUT standardizedFileURL: on iOS it rewrites
+            // /private<->/var, so the old hasPrefix check failed for every file
+            // and nothing was extracted. A plain rel-path check is enough.
+            if rel.isEmpty || rel.hasPrefix("/") || rel.components(separatedBy: "/").contains("..") { continue }
             let dest = appRoot.appendingPathComponent(rel)
-            guard dest.standardizedFileURL.path.hasPrefix(appRoot.standardizedFileURL.path) else { continue }
             try? fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
             let slice = Data(tar[e.offset..<min(e.offset + e.size, tar.count)])
-            try? slice.write(to: dest)
+            do { try slice.write(to: dest); written += 1 }
+            catch { if firstWriteError == nil { firstWriteError = (error as NSError).localizedDescription } }
         }
 
         // Sanity check: the bundle must have a readable Info.plist naming an
@@ -344,8 +349,9 @@ enum UnionDebInspector {
         // "Unknown.app" with a (null) binary.
         let infoURL = appRoot.appendingPathComponent("Info.plist")
         guard let info = NSDictionary(contentsOf: infoURL) else {
+            let detail = "wrote \(written) files" + (firstWriteError.map { "; first error: \($0)" } ?? "")
             try? fm.removeItem(at: work)
-            throw NSError(domain: "Union", code: 12, userInfo: [NSLocalizedDescriptionKey: "Couldn't read Info.plist from the extracted app bundle."])
+            throw NSError(domain: "Union", code: 12, userInfo: [NSLocalizedDescriptionKey: "Couldn't read Info.plist from the extracted app bundle (\(detail))."])
         }
         guard let exec = info["CFBundleExecutable"] as? String, !exec.isEmpty,
               fm.fileExists(atPath: appRoot.appendingPathComponent(exec).path) else {

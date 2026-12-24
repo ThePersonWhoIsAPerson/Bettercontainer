@@ -90,4 +90,85 @@ void NSFMGuestHooksInit(void) {
     return ans;
 }
 
+// MARK: - Union fake-jailbreak environment
+// Spoofs the common on-disk markers that apps/tweaks look for to decide a
+// device is jailbroken, so jb-gated software will launch inside the guest.
+// Nothing outside the guest process is touched; this only changes what this
+// one app sees from NSFileManager. Toggle: lcSharedDefaults "UnionFakeJailbreak"
+// (default ON). Can break apps that REFUSE to run when they detect a jailbreak
+// (some banking / streaming / anti-cheat apps) — turn it off for those.
+BOOL unionFakeJailbreak = NO;
+static NSArray<NSString*>* unionFakeJBPaths = nil;
+
+static BOOL unionIsFakeJBPath(NSString *path) {
+    if(path.length == 0 || [path characterAtIndex:0] != '/') return NO;
+    for(NSString *p in unionFakeJBPaths) {
+        if([path isEqualToString:p] || [path hasPrefix:[p stringByAppendingString:@"/"]]) return YES;
+    }
+    return NO;
+}
+
+@implementation NSFileManager(UnionFakeJailbreak)
+
+- (BOOL)hook_fileExistsAtPath:(NSString *)path {
+    if(unionFakeJailbreak && unionIsFakeJBPath(path)) return YES;
+    return [self hook_fileExistsAtPath:path];
+}
+
+- (BOOL)hook_fileExistsAtPath:(NSString *)path isDirectory:(BOOL *)isDirectory {
+    if(unionFakeJailbreak && unionIsFakeJBPath(path)) {
+        if(isDirectory) {
+            NSString *ext = path.pathExtension;
+            *isDirectory = (ext.length == 0 || [path hasSuffix:@".app"] || [path hasSuffix:@".bundle"] || [path hasSuffix:@".framework"]) && ![path hasSuffix:@".dylib"];
+        }
+        return YES;
+    }
+    return [self hook_fileExistsAtPath:path isDirectory:isDirectory];
+}
+
 @end
+
+void UnionFakeJailbreakHooksInit(void) {
+    id setting = [NSUserDefaults.lcSharedDefaults objectForKey:@"UnionFakeJailbreak"];
+    unionFakeJailbreak = (setting == nil) ? YES : [setting boolValue]; // default ON
+    if(!unionFakeJailbreak) return;
+    unionFakeJBPaths = @[
+        @"/Applications/Cydia.app",
+        @"/Applications/Sileo.app",
+        @"/Applications/Zebra.app",
+        @"/Applications/Installer.app",
+        @"/var/jb",
+        @"/var/jb/usr/bin",
+        @"/var/jb/usr/lib",
+        @"/var/jb/etc/apt",
+        @"/var/jb/Library/MobileSubstrate",
+        @"/private/var/jb",
+        @"/bin/bash",
+        @"/bin/sh",
+        @"/bin/zsh",
+        @"/usr/bin/ssh",
+        @"/usr/sbin/sshd",
+        @"/usr/libexec/sftp-server",
+        @"/etc/apt",
+        @"/etc/ssh/sshd_config",
+        @"/private/var/lib/apt",
+        @"/private/var/lib/cydia",
+        @"/private/var/stash",
+        @"/usr/lib/systemhook.dylib",
+        @"/usr/lib/TweakInject.dylib",
+        @"/usr/lib/libjailbreak.dylib",
+        @"/usr/lib/libhooker.dylib",
+        @"/usr/lib/substrate",
+        @"/Library/MobileSubstrate/MobileSubstrate.dylib",
+        @"/Library/MobileSubstrate/DynamicLibraries",
+        @"/Library/PreferenceBundles",
+        @"/usr/libexec/cydia",
+        @"/usr/libexec/substrate",
+        @"/.installed_unc0ver",
+        @"/.bootstrapped_electra",
+        @"/jb",
+        @"/taurine",
+    ];
+    swizzle(NSFileManager.class, @selector(fileExistsAtPath:), @selector(hook_fileExistsAtPath:));
+    swizzle(NSFileManager.class, @selector(fileExistsAtPath:isDirectory:), @selector(hook_fileExistsAtPath:isDirectory:));
+}

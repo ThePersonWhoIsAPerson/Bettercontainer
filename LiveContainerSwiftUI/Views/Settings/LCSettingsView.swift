@@ -53,6 +53,7 @@ struct LCSettingsView: View {
     @AppStorage("LCOpenWebPageWithoutAsking") var silentOpenWebPage = false
     @AppStorage("LCDontSignApp", store: LCUtils.appGroupUserDefault) var dontSignApp = false
     @AppStorage("LCStrictHiding", store: LCUtils.appGroupUserDefault) var strictHiding = false
+    @AppStorage("UnionFakeJailbreak", store: LCUtils.appGroupUserDefault) var fakeJailbreak = true
     @AppStorage("dynamicColors", store: LCUtils.appGroupUserDefault) var dynamicColors = true
     @AppStorage("darkModeIcon", store: LCUtils.appGroupUserDefault) var darkModeIcon = false
     
@@ -557,6 +558,14 @@ struct LCSettingsView: View {
                     }
                 } footer: {
                     Text("lc.settings.dontSignDesc".loc)
+                }
+
+                Section {
+                    Toggle(isOn: $fakeJailbreak) {
+                        Text("Fake jailbreak environment")
+                    }
+                } footer: {
+                    Text("Makes apps inside Union see the usual jailbreak markers (/var/jb, Cydia/Sileo, MobileSubstrate, apt, etc.) so jailbreak-gated apps and tweaks will launch. Only this guest app is affected — nothing on the real system changes. Turn this off for apps that refuse to run on a jailbroken device (some banking, streaming or anti-cheat apps).")
                 }
         }
         .navigationTitle("Apps & Launching")
