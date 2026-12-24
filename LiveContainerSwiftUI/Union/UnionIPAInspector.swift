@@ -69,6 +69,35 @@ struct UnionZip {
         return nil
     }
 
+    // Extract every entry to disk under `dest`, preserving the archive's paths
+    // (iOS bundles are flat, so there are no symlinks to worry about). Returns
+    // the extracted "Payload/<App>.app" directory.
+    func extractAll(to dest: URL) throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: dest, withIntermediateDirectories: true)
+        var appDir: URL?
+        for name in order {
+            if name.contains("..") { continue }   // never escape the destination
+            let out = dest.appendingPathComponent(name)
+            if name.hasSuffix("/") {
+                try fm.createDirectory(at: out, withIntermediateDirectories: true)
+            } else {
+                try fm.createDirectory(at: out.deletingLastPathComponent(), withIntermediateDirectories: true)
+                guard let data = extract(name) else {
+                    throw NSError(domain: "Union", code: 10, userInfo: [NSLocalizedDescriptionKey: "Couldn't extract \(name) from the IPA"])
+                }
+                try Data(data).write(to: out)
+            }
+            if appDir == nil, let r = name.range(of: ".app/"), name.hasPrefix("Payload/") {
+                appDir = dest.appendingPathComponent(String(name[..<r.upperBound]))
+            }
+        }
+        guard let appDir, fm.fileExists(atPath: appDir.path) else {
+            throw NSError(domain: "Union", code: 11, userInfo: [NSLocalizedDescriptionKey: "No Payload/*.app in the IPA"])
+        }
+        return appDir
+    }
+
     // find first bundle executable path given the .app dir + executable name
     func appName() -> String? {
         for n in order {

@@ -279,25 +279,35 @@ final class UnionHomeScreen: ObservableObject {
         // The device UDID is cached so step 1 doesn't need the tunnel after the
         // first run. ensureDeviceReachable/restoreCellular are the same shortcuts
         // JIT uses; on Wi-Fi they're no-ops.
-        update(task, "Signing in…", 0.3)
-        try await UnionAccount.shared.signInSilentlyIfNeeded()
-        let account = UnionAccount.shared
+        let signed: URL
+        var usedImportedCert = false
+        if let cert = UnionCertStore.shared.active {
+            // Feather-style: sign with an imported certificate + profile, no
+            // Apple Account involved. Produces the signed .app directly.
+            update(task, "Signing with \(cert.name)…", 0.4)
+            signed = try await Self.signWithImportedCert(ipa: ipa, cert: cert)
+            usedImportedCert = true
+        } else {
+            update(task, "Signing in…", 0.3)
+            try await UnionAccount.shared.signInSilentlyIfNeeded()
+            let account = UnionAccount.shared
 
-        // Device identity (prefer cache so signing can keep mobile data on).
-        let device = try await deviceIdentity(task: task, manageCellular: manageCellular)
+            // Device identity (prefer cache so signing can keep mobile data on).
+            let device = try await deviceIdentity(task: task, manageCellular: manageCellular)
 
-        // Register + sign: Apple developer API, needs the internet (data ON).
-        update(task, "Signing…", 0.4)
-        let signed: URL = try await withCheckedThrowingContinuation { continuation in
-            UnionAccount.queue.async {
-                do {
-                    try account.registerDevice(udid: device.udid, name: device.name)
-                    let app = try account.sign(app: ipa, udid: device.udid) { value in
-                        DispatchQueue.main.async { MainActor.assumeIsolated { UnionHomeScreen.shared.update(task, "Signing…", 0.4 + value * 0.3) } }
+            // Register + sign: Apple developer API, needs the internet (data ON).
+            update(task, "Signing…", 0.4)
+            signed = try await withCheckedThrowingContinuation { continuation in
+                UnionAccount.queue.async {
+                    do {
+                        try account.registerDevice(udid: device.udid, name: device.name)
+                        let app = try account.sign(app: ipa, udid: device.udid) { value in
+                            DispatchQueue.main.async { MainActor.assumeIsolated { UnionHomeScreen.shared.update(task, "Signing…", 0.4 + value * 0.3) } }
+                        }
+                        continuation.resume(returning: app)
+                    } catch {
+                        continuation.resume(throwing: error)
                     }
-                    continuation.resume(returning: app)
-                } catch {
-                    continuation.resume(throwing: error)
                 }
             }
         }
@@ -305,8 +315,10 @@ final class UnionHomeScreen: ObservableObject {
 
         let info = NSDictionary(contentsOf: signed.appendingPathComponent("Info.plist")) as? [String: Any] ?? [:]
         let bundleID = info["CFBundleIdentifier"] as? String ?? ""
+        // The Apple Account signer appends the team ID to the bundle ID; the
+        // imported-cert path keeps the app's real bundle ID, so don't strip it.
         let teamSuffix = bundleID.split(separator: ".").last.map(String.init) ?? ""
-        let original = bundleID.hasSuffix(".\(teamSuffix)") ? String(bundleID.dropLast(teamSuffix.count + 1)) : bundleID
+        let original = (!usedImportedCert && bundleID.hasSuffix(".\(teamSuffix)")) ? String(bundleID.dropLast(teamSuffix.count + 1)) : bundleID
         let name = info["CFBundleDisplayName"] as? String ?? info["CFBundleName"] as? String ?? original
         let version = info["CFBundleShortVersionString"] as? String ?? ""
         let expires = Self.profileExpiry(in: signed)
@@ -359,6 +371,30 @@ final class UnionHomeScreen: ObservableObject {
         apps.append(record)
         apps.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         save()
+    }
+
+    // Extract the IPA and sign the .app with an imported certificate + profile.
+    // Returns the signed .app; its parent dir is removed by the caller.
+    private static func signWithImportedCert(ipa: URL, cert: UnionImportedCert) async throws -> URL {
+        guard let material = UnionCertStore.shared.material(for: cert.id) else {
+            throw NSError(domain: "Union", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                "“\(cert.name)”’s files are missing. Re-import it in Settings → Certificates."])
+        }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cert-sign-\(UUID().uuidString)", isDirectory: true)
+        guard let data = try? Data(contentsOf: ipa), let zip = UnionZip([UInt8](data)) else {
+            throw NSError(domain: "Union", code: 2, userInfo: [NSLocalizedDescriptionKey: "Couldn't read the IPA."])
+        }
+        let appDir = try zip.extractAll(to: root)
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            SecuritySigner.signAppForInstall(at: appDir, p12: material.p12, pass: material.password,
+                                             provision: material.provision) { ok, err in
+                if ok { cont.resume() }
+                else { cont.resume(throwing: err ?? NSError(domain: "Union", code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "Signing with the certificate failed."])) }
+            }
+        }
+        return appDir
     }
 
     static func appIcon(in app: URL) -> UIImage? {

@@ -59,6 +59,8 @@ struct UnionCertificatesView: View {
 
     var body: some View {
         Form {
+            UnionImportedCertsSection()
+
             Section {
                 UnionLoader(loading: loading, error: error, isEmpty: certificates.isEmpty,
                             emptyText: "No development certificates.") {

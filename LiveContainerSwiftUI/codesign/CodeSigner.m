@@ -257,6 +257,123 @@ static void signFiles(NSArray<NSURL *> *files, NSData *data, NSString *password,
     return error == nil;
 }
 
+// The <Entitlements> dict inside a .mobileprovision (a CMS blob with a plaintext
+// plist), as XML plist data — or nil if it has none.
+static NSData *entitlementsFromProvision(NSData *provision) {
+    if (!provision.length) return nil;
+    NSData *open = [@"<?xml" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *close = [@"</plist>" dataUsingEncoding:NSUTF8StringEncoding];
+    NSRange start = [provision rangeOfData:open options:0 range:NSMakeRange(0, provision.length)];
+    if (start.location == NSNotFound) return nil;
+    NSRange rest = NSMakeRange(start.location, provision.length - start.location);
+    NSRange end = [provision rangeOfData:close options:0 range:rest];
+    if (end.location == NSNotFound) return nil;
+    NSData *plistData = [provision subdataWithRange:NSMakeRange(start.location, end.location + end.length - start.location)];
+    NSDictionary *plist = [NSPropertyListSerialization propertyListWithData:plistData options:0 format:NULL error:NULL];
+    NSDictionary *ent = plist[@"Entitlements"];
+    if (![ent isKindOfClass:NSDictionary.class]) return nil;
+    return [NSPropertyListSerialization dataWithPropertyList:ent format:NSPropertyListXMLFormat_v1_0 options:0 error:NULL];
+}
+
+// A 0xFADE7171 entitlements superblob wrapping the given entitlements plist.
+static NSData *entitlementsBlob(NSData *entXML) {
+    uint32_t header[] = {OSSwapHostToBigInt32(0xFADE7171), OSSwapHostToBigInt32((uint32_t)(2 * sizeof(uint32_t) + entXML.length))};
+    NSMutableData *blob = [NSMutableData dataWithBytes:header length:sizeof(header)];
+    [blob appendData:entXML];
+    return blob;
+}
+
+// Sign one URL (a bundle or a bare Mach-O) with a fresh identity from the p12,
+// optionally with an entitlements blob and an explicit identifier.
+static NSError *signOneWithP12(NSURL *url, NSData *p12, NSString *pass, NSData *entBlob, NSString *identifier) {
+    NSError *error = nil;
+    SecIdentityRef identity = copyPKCS12Identity(p12, pass, &error);
+    if (!identity) return error ?: securityError(errSecDecode, @"Couldn't read the certificate (.p12)");
+    NSMutableDictionary *params = [NSMutableDictionary dictionary];
+    params[(__bridge id)kSecCodeSignerIdentity] = CFBridgingRelease(identity);  // ARC owns it now
+    if (identifier) params[(__bridge id)kSecCodeSignerIdentifier] = identifier;
+    if (entBlob) params[(__bridge id)kSecCodeSignerEntitlements] = entBlob;
+    return applySignature(url, params);
+}
+
+static NSError *signAppForInstall(NSURL *appURL, NSData *p12, NSString *pass, NSData *provision, NSProgress *progress) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSError *error = nil;
+
+    // Fail early with a clear message if the certificate/password is wrong.
+    SecIdentityRef test = copyPKCS12Identity(p12, pass, &error);
+    if (!test) return error ?: securityError(errSecDecode, @"Couldn't read the certificate (.p12). Wrong password?");
+    CFRelease(test);
+
+    // Embed the provisioning profile and pull its entitlements.
+    if (provision.length)
+        [provision writeToURL:[appURL URLByAppendingPathComponent:@"embedded.mobileprovision"] atomically:YES];
+    NSData *entXML = entitlementsFromProvision(provision);
+    NSData *entBlob = entXML ? entitlementsBlob(entXML) : nil;
+
+    // Nested sub-bundles (frameworks, app extensions, nested apps), deepest first.
+    NSMutableArray<NSURL *> *subBundles = [NSMutableArray array];
+    NSDirectoryEnumerator *en = [fm enumeratorAtURL:appURL includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                                            options:NSDirectoryEnumerationSkipsHiddenFiles errorHandler:nil];
+    for (NSURL *u in en) {
+        NSString *ext = u.pathExtension.lowercaseString;
+        if (![ext isEqualToString:@"framework"] && ![ext isEqualToString:@"appex"] && ![ext isEqualToString:@"app"]) continue;
+        if ([u.URLByStandardizingPath.path isEqualToString:appURL.URLByStandardizingPath.path]) continue;  // not the top app
+        NSNumber *isDir; [u getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:nil];
+        if (isDir.boolValue) [subBundles addObject:u];
+    }
+    [subBundles sortUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+        return [@(b.pathComponents.count) compare:@(a.pathComponents.count)];
+    }];
+
+    progress.totalUnitCount = subBundles.count + 2;
+
+    // 1) Nested bundles first, so their new signatures are sealed by the parent.
+    //    Extensions/nested apps need entitlements too; frameworks don't.
+    for (NSURL *b in subBundles) {
+        NSString *ext = b.pathExtension.lowercaseString;
+        BOOL wantsEnt = [ext isEqualToString:@"appex"] || [ext isEqualToString:@"app"];
+        error = signOneWithP12(b, p12, pass, wantsEnt ? entBlob : nil, nil);
+        if (error) return error;
+        progress.completedUnitCount++;
+    }
+
+    // 2) Loose Mach-Os (e.g. dylibs) not inside a sub-bundle and not the main
+    //    executable (which the .app bundle signs).
+    NSArray<NSURL *> *machos = nestedMachOFiles(appURL, &error);
+    if (error) return error;
+    NSString *mainExe = nil;
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:[appURL URLByAppendingPathComponent:@"Info.plist"]];
+    if ([info[@"CFBundleExecutable"] isKindOfClass:NSString.class])
+        mainExe = [appURL URLByAppendingPathComponent:info[@"CFBundleExecutable"]].URLByStandardizingPath.path;
+    for (NSURL *m in machos) {
+        NSString *mp = m.URLByStandardizingPath.path;
+        BOOL inSub = NO;
+        for (NSURL *b in subBundles) if ([mp hasPrefix:[b.URLByStandardizingPath.path stringByAppendingString:@"/"]]) { inSub = YES; break; }
+        if (inSub || (mainExe && [mp isEqualToString:mainExe])) continue;
+        error = signOneWithP12(m, p12, pass, nil, m.lastPathComponent);
+        if (error) return error;
+    }
+    progress.completedUnitCount++;
+
+    // 3) The app bundle itself: signs the main executable with the entitlements
+    //    and seals CodeResources over everything above.
+    error = signOneWithP12(appURL, p12, pass, entBlob, nil);
+    progress.completedUnitCount++;
+    return error;
+}
+
++ (NSProgress *)signAppForInstallAtURL:(NSURL *)appURL p12:(NSData *)p12 pass:(NSString *)pass provisionData:(NSData *)provisionData completionHandler:(void (^)(BOOL, NSError * _Nullable))completionHandler {
+    NSProgress *progress = [NSProgress progressWithTotalUnitCount:1];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSError *error = signAppForInstall(appURL, p12, pass, provisionData, progress);
+            completionHandler(error == nil, error);
+        }
+    });
+    return progress;
+}
+
 @end
 
 @implementation LCCertWrapper {
