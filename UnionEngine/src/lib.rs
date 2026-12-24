@@ -781,3 +781,76 @@ pub extern "C" fn ue_free(ptr: *mut c_char) {
         unsafe { drop(CString::from_raw(ptr)) };
     }
 }
+
+// ---------------------------------------------------------------------------
+// Decompression for .deb data.tar members.
+//
+// iOS's Compression framework handles gzip and the .xz container but NOT the
+// raw "LZMA alone" (.lzma) format, nor zstd (which Procursus/chariz use). These
+// pure-Rust decoders cover both, verified against xz(1)/zstd(1) output.
+// ---------------------------------------------------------------------------
+
+/// Decompress `input` using `format` ("lzma", "xz" or "zstd"). On success writes
+/// the length to `out_len` and returns a heap buffer the caller must release with
+/// `ue_free_buffer`. Returns null on any failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn ue_decompress(
+    format: *const c_char,
+    input: *const u8,
+    input_len: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if format.is_null() || input.is_null() || out_len.is_null() {
+        return std::ptr::null_mut();
+    }
+    let fmt = match unsafe { CStr::from_ptr(format) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let data = unsafe { std::slice::from_raw_parts(input, input_len) };
+
+    let decoded: Result<Vec<u8>, ()> = match fmt {
+        "lzma" => {
+            let mut out = Vec::new();
+            lzma_rs::lzma_decompress(&mut std::io::Cursor::new(data), &mut out)
+                .map(|_| out)
+                .map_err(|_| ())
+        }
+        "xz" => {
+            let mut out = Vec::new();
+            lzma_rs::xz_decompress(&mut std::io::Cursor::new(data), &mut out)
+                .map(|_| out)
+                .map_err(|_| ())
+        }
+        "zstd" => decode_zstd(data),
+        _ => Err(()),
+    };
+
+    match decoded {
+        Ok(mut v) => {
+            v.shrink_to_fit();
+            let len = v.len();
+            let ptr = v.as_mut_ptr();
+            std::mem::forget(v);
+            unsafe { *out_len = len };
+            ptr
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn decode_zstd(data: &[u8]) -> Result<Vec<u8>, ()> {
+    use std::io::Read;
+    let mut decoder = ruzstd::StreamingDecoder::new(std::io::Cursor::new(data)).map_err(|_| ())?;
+    let mut out = Vec::new();
+    decoder.read_to_end(&mut out).map_err(|_| ())?;
+    Ok(out)
+}
+
+/// Release a buffer returned by `ue_decompress`.
+#[unsafe(no_mangle)]
+pub extern "C" fn ue_free_buffer(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() && len != 0 {
+        unsafe { drop(Vec::from_raw_parts(ptr, len, len)) };
+    }
+}

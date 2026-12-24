@@ -109,8 +109,31 @@ enum UnionDebInspector {
         switch compression {
         case "gzip": return gunzip(bytes)
         case "xz":   return streamDecode(bytes, COMPRESSION_LZMA)
+        // iOS's Compression framework can't do raw "LZMA alone" (.lzma) or zstd,
+        // so these go through Union Engine's pure-Rust decoders (lzma-rs / ruzstd).
+        case "lzma": return engineDecompress(bytes, "lzma")
+        case "zstd": return engineDecompress(bytes, "zstd")
+        case "none": return bytes   // uncompressed data.tar
         default:     return nil
         }
+    }
+
+    /// Decompress through Union Engine (libUnionEngine's ue_decompress). Used for
+    /// formats iOS can't handle natively: raw .lzma and zstd.
+    private typealias UEDecompressFn = @convention(c)
+        (UnsafePointer<CChar>, UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<Int>) -> UnsafeMutablePointer<UInt8>?
+    private typealias UEFreeBufFn = @convention(c) (UnsafeMutablePointer<UInt8>?, Int) -> Void
+
+    static func engineDecompress(_ bytes: [UInt8], _ format: String) -> [UInt8]? {
+        guard let fn = UnionLibrary.symbol(UnionLibrary.engine, "ue_decompress", as: UEDecompressFn.self) else { return nil }
+        var outLen = 0
+        let ptr: UnsafeMutablePointer<UInt8>? = bytes.withUnsafeBufferPointer { buf in
+            format.withCString { fmt in fn(fmt, buf.baseAddress, buf.count, &outLen) }
+        }
+        guard let ptr else { return nil }
+        let result = Array(UnsafeBufferPointer(start: ptr, count: outLen))
+        UnionLibrary.symbol(UnionLibrary.engine, "ue_free_buffer", as: UEFreeBufFn.self)?(ptr, outLen)
+        return result
     }
 
     private static func gunzip(_ bytes: [UInt8]) -> [UInt8]? {
