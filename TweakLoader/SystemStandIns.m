@@ -38,6 +38,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <mach/mach.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -221,6 +222,104 @@ static int LCFile_faccessat(int fd, const char *path, int mode, int flag) { MAP(
 static int LCFile_mkdirat(int fd, const char *path, mode_t mode) { MAP(path); return mkdirat(fd, pathMapped, mode); }
 static int LCFile_unlinkat(int fd, const char *path, int flag) { MAP(path); return unlinkat(fd, pathMapped, flag); }
 
+#pragma mark File helper programs
+
+// Package managers change their folders by launching mv, rm, mkdir, cp, ln,
+// chmod and chown "as root" (Sileo moves every downloaded package list into place
+// this way). Union can't launch programs, so do those few operations here, in
+// this process and with this app's own permissions.
+
+// Only the app's own storage may be changed: the private System Files folder,
+// the app's home and its temporary folder. Never a folder the user picked.
+static bool LCHelperPath(const char *path, char *out) {
+    char full[PATH_MAX], parent[PATH_MAX], real[PATH_MAX], root[PATH_MAX];
+    if(!path || path[0] != '/') return false;
+    if(!LCMapPathQuietly(path, full) && !LCCleanPath(path, full)) return false;
+    // Follow links in the nearest folder that exists, so a link can't lead out.
+    strlcpy(parent, full, sizeof(parent));
+    do {
+        char *slash = strrchr(parent, '/');
+        if(!slash || slash == parent) return false;
+        *slash = 0;
+    } while(!realpath(parent, real));
+    const char *allowed[] = { getenv("HOME"), getenv("TMPDIR") };
+    for(int i = 0; i < 2; i++) {
+        if(!allowed[i] || !realpath(allowed[i], root)) continue;
+        if(LCIsInside(real, root)) {
+            strlcpy(out, full, PATH_MAX);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void LCRunFileHelper(const char *name, char *const argv[]) {
+    if(!strcmp(name, "chmod") || !strcmp(name, "chown")) return; // nothing to own
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    bool symbolic = false;
+    for(int i = 1; argv && argv[0] && argv[i]; i++) {
+        if(argv[i][0] == '-') {
+            if(strchr(argv[i], 's')) symbolic = true;
+            continue;
+        }
+        char path[PATH_MAX];
+        if(!LCHelperPath(argv[i], path)) {
+            LCStandInLog("FAILED %s: %s is outside the app's own storage", name, argv[i]);
+            return;
+        }
+        [paths addObject:@(path)];
+    }
+
+    NSError *error = nil;
+    bool ok = true;
+    if(!strcmp(name, "rm") || !strcmp(name, "mkdir")) {
+        for(NSString *path in paths) {
+            if(!strcmp(name, "mkdir")) {
+                ok = [files createDirectoryAtPath:path withIntermediateDirectories:YES attributes:nil error:&error] && ok;
+            } else if([files attributesOfItemAtPath:path error:nil]) {
+                ok = [files removeItemAtPath:path error:&error] && ok;
+            }
+        }
+    } else if(paths.count == 2) { // mv, cp, ln
+        NSString *from = paths[0], *to = paths[1];
+        BOOL folder = NO;
+        if([files fileExistsAtPath:to isDirectory:&folder] && folder) {
+            to = [to stringByAppendingPathComponent:from.lastPathComponent];
+        }
+        if(![files attributesOfItemAtPath:from error:&error]) {
+            ok = false; // keep what is already at the destination
+        } else {
+            [files removeItemAtPath:to error:nil];
+            if(!strcmp(name, "mv")) ok = [files moveItemAtPath:from toPath:to error:&error];
+            else if(symbolic) ok = [files createSymbolicLinkAtPath:to withDestinationPath:from error:&error];
+            else ok = [files copyItemAtPath:from toPath:to error:&error];
+        }
+    } else {
+        ok = false;
+    }
+    if(!ok) LCStandInLog("FAILED %s: %s", name, error.localizedDescription.UTF8String ?: "unexpected arguments");
+}
+
+static int LCFile_posix_spawn(pid_t *pid, const char *path, const posix_spawn_file_actions_t *actions,
+                              const posix_spawnattr_t *attributes, char *const argv[], char *const envp[]) {
+    static const char *folders[] = { "/bin/", "/usr/bin/", "/var/jb/bin/", "/var/jb/usr/bin/" };
+    static const char *names[] = { "mv", "rm", "mkdir", "cp", "ln", "chmod", "chown" };
+    for(size_t f = 0; path && f < sizeof(folders) / sizeof(folders[0]); f++) {
+        size_t length = strlen(folders[f]);
+        if(strncmp(path, folders[f], length)) continue;
+        for(size_t n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
+            if(strcmp(path + length, names[n])) continue;
+            @autoreleasepool { LCRunFileHelper(names[n], argv); }
+            // No process was made. waitpid() on this id fails and leaves the
+            // caller's status at 0, and its output pipes reach end of file.
+            if(pid) *pid = INT_MAX - 1;
+            return 0;
+        }
+    }
+    return posix_spawn(pid, path, actions, attributes, argv, envp);
+}
+
 static void LCHookFileFunctions(void) {
     struct { void *function, *replacement; } functions[] = {
         { open, LCFile_open }, { creat, LCFile_creat }, { fopen, LCFile_fopen },
@@ -233,6 +332,7 @@ static void LCHookFileFunctions(void) {
         { renamex_np, LCFile_renamex_np }, { renameat, LCFile_renameat }, { renameatx_np, LCFile_renameatx_np },
         { openat, LCFile_openat }, { fstatat, LCFile_fstatat }, { faccessat, LCFile_faccessat },
         { mkdirat, LCFile_mkdirat }, { unlinkat, LCFile_unlinkat },
+        { posix_spawn, LCFile_posix_spawn },
     };
     for(size_t i = 0; i < sizeof(functions) / sizeof(functions[0]); i++) {
         LCReplaceFunction(functions[i].function, functions[i].replacement);
@@ -361,7 +461,7 @@ static void LCSetUpFiles(void) {
                               // not the standard /var/lib/dpkg + sources.list.d. The device Stand-In
                               // Log showed it reading exactly these, so seed them too.
                               @"Library/dpkg/info", @"Library/dpkg/updates", @"Library/dpkg/triggers",
-                              @"etc/apt/sileo.list.d",
+                              @"etc/apt/sileo.list.d", @"var/lib/apt/sileolists", @"var/jb/var/lib/apt/sileolists",
                               @"var/jb/var/lib/apt/lists/partial", @"var/jb/var/cache/apt/archives/partial",
                               @"var/jb/var/lib/dpkg/info", @"var/jb/var/lib/dpkg/updates", @"var/jb/var/lib/dpkg/triggers",
                               @"var/jb/etc/apt/sources.list.d", @"var/jb/etc/apt/sileo.list.d",
