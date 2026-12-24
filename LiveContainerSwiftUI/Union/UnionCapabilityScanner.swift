@@ -26,6 +26,9 @@ import UIKit
 import Darwin
 import Security
 import LocalAuthentication
+import AVFoundation
+import Photos
+import Contacts
 
 enum UnionCapabilityStatus: String {
     case supported = "Supported"
@@ -63,7 +66,7 @@ struct UnionCapabilityResult: Identifiable {
 /// (capability, not exploit) database — add supported checks over time.
 enum UnionCapabilityChecks {
 
-    static let categoryOrder = ["Device", "Userspace capabilities", "Union runtime", "Sandbox boundaries"]
+    static let categoryOrder = ["Device", "Userspace capabilities", "Permissions", "Union runtime", "Sandbox boundaries"]
 
     // MARK: Helpers
 
@@ -189,6 +192,69 @@ enum UnionCapabilityChecks {
         return (.unavailable, "\(path): not loadable")
     }
 
+    /// Does a private SpringBoardServices API actually RETURN data, or is it
+    /// entitlement-gated? Distinguishes symbol-missing / callable / gated-nil.
+    static func springBoardServicesProbe() -> (UnionCapabilityStatus, String) {
+        let path = "/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices"
+        guard let handle = dlopen(path, RTLD_LAZY) else {
+            return (.unavailable, "SpringBoardServices not loadable")
+        }
+        defer { dlclose(handle) }
+        guard let sym = dlsym(handle, "SBSCopyFrontmostApplicationDisplayIdentifier") else {
+            return (.info, "loaded, but SBSCopyFrontmostApplicationDisplayIdentifier not exported")
+        }
+        typealias Frontmost = @convention(c) () -> Unmanaged<CFString>?
+        if let value = unsafeBitCast(sym, to: Frontmost.self)()?.takeRetainedValue() {
+            return (.supported, "SBSCopyFrontmostApplicationDisplayIdentifier returned \"\(value as String)\" — API callable")
+        }
+        return (.restricted, "symbol present but returned nil — entitlement-gated (API availability is not access)")
+    }
+
+    /// Load a library, resolve a symbol, then close the handle — both directions.
+    static func dylibLoadUnloadProbe() -> (UnionCapabilityStatus, String) {
+        let path = "/usr/lib/libz.1.dylib"
+        guard let handle = dlopen(path, RTLD_NOW) else {
+            return (.unavailable, "load failed: \(dlerror().map { String(cString: $0) } ?? "?")")
+        }
+        let hasSymbol = dlsym(handle, "zlibVersion") != nil
+        let closed = dlclose(handle)
+        if !hasSymbol { return (.restricted, "loaded but symbol missing") }
+        return (.supported, "loaded, resolved a symbol, and closed the handle (dlclose=\(closed))")
+    }
+
+    // MARK: Permissions (status only — no prompts, no data access)
+
+    static func avAuthProbe(_ media: AVMediaType, _ label: String) -> (UnionCapabilityStatus, String) {
+        switch AVCaptureDevice.authorizationStatus(for: media) {
+        case .authorized: return (.supported, "\(label): granted")
+        case .notDetermined: return (.info, "\(label): not requested yet (would prompt)")
+        case .denied: return (.restricted, "\(label): denied by user")
+        case .restricted: return (.restricted, "\(label): restricted")
+        @unknown default: return (.info, "\(label): unknown")
+        }
+    }
+
+    static func photosAuthProbe() -> (UnionCapabilityStatus, String) {
+        switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
+        case .authorized: return (.supported, "Photos: full access")
+        case .limited: return (.supported, "Photos: limited access")
+        case .notDetermined: return (.info, "Photos: not requested yet (would prompt)")
+        case .denied: return (.restricted, "Photos: denied by user")
+        case .restricted: return (.restricted, "Photos: restricted")
+        @unknown default: return (.info, "Photos: unknown")
+        }
+    }
+
+    static func contactsAuthProbe() -> (UnionCapabilityStatus, String) {
+        switch CNContactStore.authorizationStatus(for: .contacts) {
+        case .authorized: return (.supported, "Contacts: granted")
+        case .notDetermined: return (.info, "Contacts: not requested yet (would prompt)")
+        case .denied: return (.restricted, "Contacts: denied by user")
+        case .restricted: return (.restricted, "Contacts: restricted")
+        @unknown default: return (.info, "Contacts: unknown")
+        }
+    }
+
     // MARK: Union runtime
 
     /// Can this process map executable memory (what JIT needs, what code-signing
@@ -277,9 +343,16 @@ enum UnionCapabilityChecks {
         ("Userspace capabilities", "Battery", batteryProbe),
         ("Userspace capabilities", "Load framework: Vision (public)", { publicFrameworkProbe("/System/Library/Frameworks/Vision.framework/Vision") }),
         ("Userspace capabilities", "Load framework: SpringBoardServices (private)", { privateFrameworkProbe("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices") }),
+        ("Userspace capabilities", "SpringBoardServices API callable", springBoardServicesProbe),
+
+        ("Permissions", "Camera", { avAuthProbe(.video, "Camera") }),
+        ("Permissions", "Microphone", { avAuthProbe(.audio, "Microphone") }),
+        ("Permissions", "Photos", photosAuthProbe),
+        ("Permissions", "Contacts", contactsAuthProbe),
 
         ("Union runtime", "Executable memory (JIT)", execMemoryProbe),
         ("Union runtime", "In-process code execution (own app)", inProcessExecProbe),
+        ("Union runtime", "Dynamic library load/unload", dylibLoadUnloadProbe),
         ("Union runtime", "Managed storage (rootless-style)", managedStorageProbe),
 
         ("Sandbox boundaries", "Write: /private/var/mobile", { writeProbe("/private/var/mobile/union_probe.tmp") }),
