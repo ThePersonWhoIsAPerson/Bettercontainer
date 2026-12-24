@@ -314,9 +314,26 @@ static void LCSetUpFiles(void) {
     for(NSString *folder in @[@"Applications", @"Library", @"System", @"etc", @"tmp", @"usr", @"private/etc", @"private/tmp", @"private/var",
                               @"var/containers/Bundle/Application", @"var/mobile/Containers/Data/Application",
                               @"var/mobile/Containers/Shared/AppGroup", @"var/mobile/Documents", @"var/mobile/Library/Caches",
-                              @"var/mobile/Library/Preferences", @"var/mobile/Media/DCIM", @"var/mobile/Media/Downloads", @"var/root", @"var/tmp"]) {
+                              @"var/mobile/Library/Preferences", @"var/mobile/Media/DCIM", @"var/mobile/Media/Downloads", @"var/root", @"var/tmp",
+                              // Jailbreak / dpkg / apt skeleton, so .deb apps (Sileo etc.) find the
+                              // directory tree they expect. These live only in the app's fake root.
+                              @"var/lib/apt/lists/partial", @"var/lib/apt/lists/auxfiles", @"var/cache/apt/archives/partial",
+                              @"var/lib/dpkg/info", @"var/lib/dpkg/updates", @"var/lib/dpkg/triggers",
+                              @"etc/apt/sources.list.d", @"etc/apt/preferences.d", @"usr/lib", @"usr/bin", @"usr/share",
+                              @"var/jb/var/lib/apt/lists/partial", @"var/jb/var/cache/apt/archives/partial",
+                              @"var/jb/var/lib/dpkg/info", @"var/jb/var/lib/dpkg/updates", @"var/jb/var/lib/dpkg/triggers",
+                              @"var/jb/etc/apt/sources.list.d", @"var/jb/etc/apt/preferences.d", @"var/jb/usr/lib"]) {
         if(![NSFileManager.defaultManager createDirectoryAtPath:[root stringByAppendingPathComponent:folder]
                                     withIntermediateDirectories:YES attributes:nil error:nil]) failed++;
+    }
+    // dpkg expects a status (and available) database to exist; an empty one means
+    // "nothing installed", which is fine for browsing repos.
+    for(NSString *dbRel in @[@"var/lib/dpkg", @"var/jb/var/lib/dpkg"]) {
+        for(NSString *dbFile in @[@"status", @"available"]) {
+            NSString *p = [[root stringByAppendingPathComponent:dbRel] stringByAppendingPathComponent:dbFile];
+            if(![NSFileManager.defaultManager fileExistsAtPath:p])
+                [NSFileManager.defaultManager createFileAtPath:p contents:[NSData data] attributes:nil];
+        }
     }
     LCStandInLog("%sfiles: System Files folder is ready (%d folders couldn't be made)", failed ? "FAILED " : "OK ", failed);
     LCHookFoundation();

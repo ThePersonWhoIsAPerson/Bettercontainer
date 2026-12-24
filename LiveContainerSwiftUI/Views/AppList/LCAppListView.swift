@@ -765,7 +765,13 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         // Union: remember what the app was made with; signing it again drops that.
         if let info = finalNewApp.info() {
             let previous = appToReplace?.appInfo.info()?["UnionStandIns"] as? Bool
-            info["UnionStandIns"] = previous ?? compatibility.needsStandIns
+            // Union: jailbreak apps from a .deb (extractedPayload != nil) expect a
+            // real root filesystem (/var/lib/apt, /usr, …). Turn on the fake-root
+            // redirection for them so their writes land in the app's own container
+            // instead of failing. Gated by the fake-jailbreak toggle.
+            let debInstall = extractedPayload != nil
+            let fakeJBOn = LCUtils.appGroupUserDefault.object(forKey: "UnionFakeJailbreak") as? Bool ?? true
+            info["UnionStandIns"] = previous ?? ((debInstall && fakeJBOn) ? true : compatibility.needsStandIns)
             info["UnionEntitlements"] = compatibility.entitlements
             finalNewApp.save()
         }
