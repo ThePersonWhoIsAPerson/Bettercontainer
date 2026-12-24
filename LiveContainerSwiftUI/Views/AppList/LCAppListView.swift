@@ -300,7 +300,11 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
         .betterFileImporter(isPresented: $choosingIPA, types: [.ipa, .tipa, .deb], multiple: false, callback: { fileUrls in
             let url = fileUrls[0]
             if url.pathExtension.lowercased() == "deb" {
-                inspectDebPackage(url)
+                if UnionPackageEnvironmentEval.isGuestTweakDeb(url) {
+                    installGuestTweakFromDeb(url)
+                } else {
+                    inspectDebPackage(url)
+                }
             } else {
                 Task { await startInstallApp(url) }
             }
@@ -918,9 +922,16 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             // install from local, we directly call local install method
             let fileExtension = installUrl.pathExtension.lowercased()
             if fileExtension == "deb" {
-                // Route .deb to the Package Inspector / installer (used by the
-                // in-app package browser's deep-link handoff).
-                inspectDebPackage(installUrl)
+                // A tweak/framework .deb can't be sideloaded as an app. Route it
+                // into the guest-tweak flow (install, then pick which Union app
+                // loads it); an app .deb keeps the inspector/installer path. This
+                // is the general handoff for any apt front-end — Sileo, Zebra, apt,
+                // dpkg all funnel their "install" through here.
+                if UnionPackageEnvironmentEval.isGuestTweakDeb(installUrl) {
+                    installGuestTweakFromDeb(installUrl)
+                } else {
+                    inspectDebPackage(installUrl)
+                }
                 return
             }
             if fileExtension != "ipa" && fileExtension != "tipa" {
@@ -1224,6 +1235,74 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
 
     // A .deb isn't a runnable app, so route it to the Package Inspector instead
     // of the app installer. Copy to tmp while the security scope is held.
+    /// A tweak/framework .deb (handed over from apt/Sileo/Zebra, or imported):
+    /// extract its injectable code into a TweakLoader folder, then push a view to
+    /// pick which Union app should load it. Does NOT claim it loaded — TweakLoader
+    /// confirms that at the guest app's launch.
+    func installGuestTweakFromDeb(_ url: URL) {
+        let scoped = url.startAccessingSecurityScopedResource()
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tweak-\(UUID().uuidString).deb")
+        do {
+            try? FileManager.default.removeItem(at: tmp)
+            try FileManager.default.copyItem(at: url, to: tmp)
+        } catch {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            errorInfo = "Couldn't read the package: \(error.localizedDescription)"
+            errorShow = true
+            return
+        }
+        if scoped { url.stopAccessingSecurityScopedResource() }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var ok: UnionTweakInstallResult? = nil
+            var failMsg: String? = nil
+            do { ok = try UnionDebTweakInstaller.install(fromDeb: tmp) }
+            catch { failMsg = error.localizedDescription }
+            try? FileManager.default.removeItem(at: tmp)
+            DispatchQueue.main.async {
+                if let failMsg {
+                    self.errorInfo = failMsg
+                    self.errorShow = true
+                    return
+                }
+                guard let r = ok else { return }
+                self.offerTweakAssignment(r)
+            }
+        }
+    }
+
+    /// Pushes the app-picker for a just-installed tweak and reports the outcome.
+    private func offerTweakAssignment(_ r: UnionTweakInstallResult) {
+        let libs = r.dylibs + r.frameworks
+        var summary = "Added tweak folder “\(r.folderName)”"
+        if !libs.isEmpty { summary += " (\(libs.joined(separator: ", ")))" }
+        if !r.warnings.isEmpty { summary += "\n\n⚠︎ " + r.warnings.joined(separator: "\n⚠︎ ") }
+        if !r.dependencyNotes.isEmpty { summary += "\n\n" + r.dependencyNotes.joined(separator: "\n") }
+
+        openNavigationView(view: AnyView(UnionTweakAssignView(
+            folderName: r.folderName,
+            libraries: libs,
+            apps: sharedModel.apps
+        ) { picked in
+            self.isNavigationActive = false
+            self.navigateTo = nil
+            if let picked { picked.uiTweakFolder = r.folderName }
+            let message: String
+            if let picked {
+                message = "\(summary)\n\nSet as “\(picked.appInfo.displayName() ?? "the app")”’s tweak folder. Launch that app in Union; watch for a “Loaded tweak” line, or a load-failure alert inside the app. (Copying isn’t loading — the app confirms at launch.)"
+            } else {
+                message = "\(summary)\n\nNot assigned yet. To load it: open an app in Union → its settings → Tweak folder → “\(r.folderName)”."
+            }
+            // Let the pop settle before presenting the list-bound alert (same
+            // reason inspectDebPackage delays its install).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                self.errorInfo = message
+                self.errorShow = true
+            }
+        }))
+    }
+
     func inspectDebPackage(_ url: URL) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }

@@ -443,6 +443,74 @@ enum UnionDebTweakInstaller {
     }
 }
 
+extension UnionPackageEnvironmentEval {
+    /// True when this .deb should be injected into a guest app rather than
+    /// sideloaded as an app — i.e. a MobileSubstrate tweak or a framework package.
+    /// Best-effort: false when it can't be read, or it carries an app, a CLI tool,
+    /// or a system/SpringBoard payload (those keep their own routes). This is what
+    /// lets an apt / Sileo / Zebra "install" of a tweak reach the guest-tweak flow
+    /// instead of dead-ending at the app installer.
+    static func isGuestTweakDeb(_ url: URL) -> Bool {
+        guard let info = try? UnionDebInspector.inspect(url: url) else { return false }
+        return UnionDebClassifier.classify(info).route == .guestTweak
+    }
+}
+
+/// Picks which guest app should load a just-installed tweak folder. Scales to any
+/// number of apps (a List, not an alert). The parent does the assigning + dismiss
+/// in `onPick` so the pushed NavigationLink can be popped programmatically.
+struct UnionTweakAssignView: View {
+    let folderName: String
+    let libraries: [String]
+    let apps: [LCAppModel]
+    let onPick: (LCAppModel?) -> Void
+
+    var body: some View {
+        List {
+            Section {
+                Label("Tweak folder “\(folderName)” is ready.", systemImage: "shippingbox.fill")
+                if !libraries.isEmpty {
+                    Text(libraries.joined(separator: ", "))
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            } footer: {
+                Text("Pick the app in Union that should load this tweak. TweakLoader injects it when that app launches — watch for a “Loaded tweak” line, or a load-failure alert inside the app. Copying isn’t loading; the app confirms at launch.")
+            }
+
+            if apps.isEmpty {
+                Section {
+                    Text("No apps are installed in Union yet. Install one, then assign this folder in its settings → Tweak folder.")
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Section("Load into") {
+                    ForEach(apps, id: \.self) { app in
+                        Button {
+                            onPick(app)
+                        } label: {
+                            HStack {
+                                Text(app.appInfo.displayName() ?? app.appInfo.bundleIdentifier() ?? "App")
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                if app.uiTweakFolder == folderName {
+                                    Image(systemName: "checkmark").foregroundColor(.accentColor)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Section {
+                Button("Not now — just keep the folder") { onPick(nil) }
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("Assign Tweak")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
 // MARK: - UI
 
 struct UnionPackagesView: View {
