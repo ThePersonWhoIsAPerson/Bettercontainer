@@ -611,25 +611,25 @@ struct LCSourcesView: View {
         } message: {
             Text(errorMessage ?? "")
         }
-        .alert("lc.sources.removeConfirmation.title".loc, isPresented: Binding(
-            get: { sourcePendingRemoval != nil },
-            set: { if !$0 { sourcePendingRemoval = nil } })
-        ) {
+        // Use confirmationDialog, not a second .alert: two chained .alert modifiers
+        // on the same view conflict and the remove confirmation never appears, so
+        // deleting a source looks like it does nothing.
+        .confirmationDialog(
+            "lc.sources.removeConfirmation.title".loc,
+            isPresented: Binding(
+                get: { sourcePendingRemoval != nil },
+                set: { if !$0 { sourcePendingRemoval = nil } }),
+            presenting: sourcePendingRemoval
+        ) { item in
             Button("lc.common.remove".loc, role: .destructive) {
-                if let sourcePendingRemoval {
-                    viewModel.removeSource(sourcePendingRemoval)
-                }
+                viewModel.removeSource(item)
                 sourcePendingRemoval = nil
             }
             Button("lc.common.cancel".loc, role: .cancel) {
                 sourcePendingRemoval = nil
             }
-        } message: {
-            if let name = sourcePendingRemoval?.displayName {
-                Text("lc.sources.removeConfirmation.message %@".localizeWithFormat(name))
-            } else {
-                Text("lc.sources.removeConfirmation.message %@".localizeWithFormat(""))
-            }
+        } message: { item in
+            Text("lc.sources.removeConfirmation.message %@".localizeWithFormat(item.displayName))
         }
         .sheet(isPresented: $isManagingSources) {
             if #available(iOS 16.0, *) {
