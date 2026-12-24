@@ -195,6 +195,7 @@
 				GuestPermissions.m,
 				Notification.m,
 				SystemAppSubstitutes.m,
+				SystemStandIns.m,
 				TweakLoader.m,
 				"UIKit+GuestHooks.m",
 			);

@@ -58,11 +58,16 @@ struct LCTabView: View {
             UnionQuestionView(question: question)
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .active { Task { await UnionUpdater.shared.check() } }
+            if phase == .active {
+                Task { await UnionUpdater.shared.check() }
+                UnionInstallRequests.shared.check()
+                UnionAppList.saveIfNeeded()
+            }
         }
         .onChange(of: account.isSignedIn) { signedIn in
             if signedIn { offerPairingAfterSignInIfNeeded() }
         }
+        .modifier(UnionInstallRequestAlert())
         .downloadAlert(helper: downloadHelper)
         .environmentObject(downloadHelper)
         .alert("lc.common.error".loc, isPresented: $errorShow){
@@ -117,6 +122,8 @@ struct LCTabView: View {
             checkAndSaveBundleId()
             checkGetTaskAllow()
             checkPrivateContainerBookmark()
+            UnionInstallRequests.shared.check()
+            UnionAppList.saveIfNeeded()
         }
         .onReceive(pub) { out in
             if let scene1 = sceneDelegate.window?.windowScene, let scene2 = out.object as? UIWindowScene, scene1 == scene2 {
@@ -149,6 +156,10 @@ struct LCTabView: View {
             } else {
                 _ = UnionJIT.shared.handle(url: url)
             }
+            return
+        }
+        if url.host?.lowercased() == "union-install" {
+            UnionInstallRequests.shared.check()
             return
         }
         if url.host?.lowercased() == "launch-app", UnionJIT.shared.handle(url: url) {

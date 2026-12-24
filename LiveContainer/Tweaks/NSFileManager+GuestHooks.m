@@ -61,7 +61,8 @@ void NSFMGuestHooksInit(void) {
 - (bool)hook_createDirectoryAtPath:(NSString *)path withIntermediateDirectories:(BOOL)createIntermediates attributes:(NSDictionary<NSFileAttributeKey,id> *)attributes error:(NSError *__autoreleasing  _Nullable *)error {
     bool ans = [self hook_createDirectoryAtPath:path withIntermediateDirectories:createIntermediates attributes:attributes error:error];
     void* callerAddr = __builtin_return_address(0);
-    if(callerAddr > webKitHeader && callerAddr < (webKitHeader + (32 << 20) )) {
+    // With Union's stand-ins on, every call comes through SystemStandIns.m instead.
+    if((callerAddr > webKitHeader && callerAddr < (webKitHeader + (32 << 20) )) || [NSUserDefaults.guestAppInfo[@"UnionStandIns"] boolValue]) {
         if([path hasSuffix:@"Library/Cookies"]) {
             // symlink Cookies folder
             // https://github.com/apple-oss-distributions/WebKit/blob/0c8cf3581e5c01d970ea411128007c9325ba2d48/Source/WebKit/Shared/Cocoa/SandboxUtilities.mm#L56

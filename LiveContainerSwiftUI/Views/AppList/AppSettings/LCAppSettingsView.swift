@@ -334,6 +334,8 @@ struct LCAppSettingsView: View {
                 }
             }
             
+            UnionStandInsSection(model: model)
+
             Section {
                 Toggle(isOn: $model.uiHideLiveContainer) {
                     Text("lc.appSettings.hideLiveContainer".loc)

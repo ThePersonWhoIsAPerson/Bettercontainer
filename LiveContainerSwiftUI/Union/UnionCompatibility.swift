@@ -16,15 +16,26 @@ struct UnionCompatibility {
     var limited: [String] = []
     /// The app asks to create code while it runs (JIT), which Union can turn on.
     var wantsJIT = false
+    /// The app expects access to the system, so "Stand in for system access"
+    /// is turned on for it (TweakLoader/SystemStandIns.m).
+    var needsStandIns = false
+    /// What the app was signed with, for its own checks once Union re-signs it.
+    var entitlements: [String: Any] = [:]
 
-    var needsWarning: Bool { !unavailable.isEmpty }
+    var needsWarning: Bool { !unavailable.isEmpty || needsStandIns }
 
     var message: String {
-        var text = "This app asks for special iOS permissions that Union can't give it. These features won't work, and the app may close by itself:\n\n"
-        text += unavailable.map { "• \($0)" }.joined(separator: "\n")
+        var text = "This app asks for special iOS permissions that Union can't give it. It may not work fully, or may close by itself."
+        if !unavailable.isEmpty {
+            text += "\n\nThese won't work:\n\n"
+            text += unavailable.map { "• \($0)" }.joined(separator: "\n")
+        }
         if !limited.isEmpty {
-            text += "\n\nUnion has its own version of these, which may not do everything:\n\n"
+            text += "\n\nUnion stands in for these, without the real access:\n\n"
             text += limited.map { "• \($0)" }.joined(separator: "\n")
+        }
+        if needsStandIns {
+            text += "\n\nThis app will also be able to see which apps are on your iPhone. You can turn this off in its settings."
         }
         if wantsJIT {
             text += "\n\nIt also asks for JIT. You can turn that on in the app's settings after installing."
@@ -52,6 +63,7 @@ struct UnionCompatibility {
 
     static func check(entitlements: [String: Any]) -> UnionCompatibility {
         var result = UnionCompatibility()
+        result.entitlements = entitlements
 
         // A permission set to false isn't asked for.
         let asked = Set(entitlements.filter { ($0.value as? Bool) != false }.keys)
@@ -65,13 +77,16 @@ struct UnionCompatibility {
         let noContainer = (entitlements["com.apple.private.security.container-required"] as? Bool) == false
         if noContainer || asks(["com.apple.private.security.no-sandbox", "com.apple.private.security.no-container"],
                                prefixes: ["com.apple.private.security.storage.", "com.apple.private.security.storage-exempt.", "com.apple.security.exception.files."]) {
-            result.unavailable.append("Opening files outside the app")
+            result.limited.append("Files outside the app: a private folder of its own instead")
+            result.needsStandIns = true
         }
         if asks(["platform-application", "com.apple.private.persona-mgmt"]) {
-            result.unavailable.append("Running as a system app")
+            result.limited.append("Running as a system app: only gets past the app's own checks")
+            result.needsStandIns = true
         }
         if asks([], prefixes: ["com.apple.private.mobileinstall", "com.apple.private.coreservices.can"]) {
-            result.unavailable.append("Installing or managing other apps")
+            result.limited.append("Installing apps: Union signs and installs them. Removing apps won't work")
+            result.needsStandIns = true
         }
         if asks(["task_for_pid-allow", "com.apple.system-task-ports"], prefixes: ["com.apple.system-task-ports."]) {
             result.unavailable.append("Reading or changing other running apps")

@@ -131,6 +131,14 @@ enum UnionDevice {
     /// Every app on this iPhone, through the pairing tunnel (like StikDebug).
     /// `type` is "User", "System" or "Internal".
     static func installedApps() throws -> [(id: String, name: String, debuggable: Bool, type: String, team: String)] {
+        try installedAppDetails().compactMap { item in
+            guard let id = item["id"] as? String else { return nil }
+            return (id, item["name"] as? String ?? id, item["debuggable"] as? Bool ?? false, item["type"] as? String ?? "", item["team"] as? String ?? "")
+        }
+    }
+
+    /// The same list with everything the installer says (see union_device_apps).
+    static func installedAppDetails() throws -> [[String: Any]] {
         try requirePairing()
         guard let fn = UnionLibrary.symbol(UnionLibrary.device, "union_device_apps", as: InfoFn.self) else {
             throw UnionError("This build of Union is missing its device component.")
@@ -141,10 +149,7 @@ enum UnionDevice {
         guard result["ok"] as? Bool == true, let list = result["apps"] as? [[String: Any]] else {
             throw UnionError(result["error"] as? String ?? "Could not list this iPhone's apps.")
         }
-        return list.compactMap { item in
-            guard let id = item["id"] as? String else { return nil }
-            return (id, item["name"] as? String ?? id, item["debuggable"] as? Bool ?? false, item["type"] as? String ?? "", item["team"] as? String ?? "")
-        }
+        return list
     }
 
     static func info() throws -> (udid: String, name: String) {

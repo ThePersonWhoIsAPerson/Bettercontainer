@@ -1,0 +1,632 @@
+//
+//  SystemStandIns.m
+//  LiveContainer
+//
+//  For apps made to run outside the sandbox (often shared as .tipa). Union
+//  can't give them that access, so when "Stand in for system access" is on for
+//  an app (LCAppInfo "UnionStandIns"), it gets ordinary replacements:
+//
+//  - Files: a path the app can't reach leads to the same path in a private
+//    folder of its own, "Documents/System Files". Nothing outside is read or
+//    changed. Paths that do work (and files the user picked) are untouched.
+//  - App list: the apps on this iPhone, which Union saved from the iPhone's
+//    installer through the pairing tunnel, plus the ones in Union.
+//  - Installing: the .ipa is handed to Union, which asks, signs and installs.
+//  - Entitlement checks: the app is told it has what it was made with. That
+//    only gets it past its own checks. iOS still decides what it can do.
+//
+//  Install links (itms-services://, sidestore://install...) are offered to
+//  Union for every app.
+//
+
+@import UIKit;
+@import ObjectiveC;
+#include <dlfcn.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+#import "../LiveContainer/utils.h"
+#import "SystemAppSubstitutes.h"
+
+static BOOL LCStandInsOn(void) {
+    static BOOL on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        on = NSUserDefaults.lcGuestAppId && !NSUserDefaults.isSideStore && [NSUserDefaults.guestAppInfo[@"UnionStandIns"] boolValue];
+    });
+    return on;
+}
+
+#pragma mark - Files
+
+static char LCFakeRoot[PATH_MAX];
+static char *LCOwnFolders[12];
+static int LCOwnFolderCount;
+
+// Removes "//", "." and ".." and a leading /private, without touching the disk.
+static bool LCCleanPath(const char *path, char *out) {
+    size_t length = 0;
+    const char *p = path;
+    while(*p) {
+        while(*p == '/') p++;
+        const char *end = p;
+        while(*end && *end != '/') end++;
+        size_t size = end - p;
+        if(size == 2 && p[0] == '.' && p[1] == '.') {
+            while(length > 0 && out[--length] != '/') {}
+        } else if(size > 0 && !(size == 1 && p[0] == '.')) {
+            if(length + size + 2 > PATH_MAX) return false;
+            out[length++] = '/';
+            memcpy(out + length, p, size);
+            length += size;
+        }
+        p = end;
+    }
+    if(length == 0) out[length++] = '/';
+    out[length] = 0;
+    if(!strncmp(out, "/private/", 9)) {
+        const char *rest = out + 8;
+        if(!strncmp(rest, "/var", 4) || !strncmp(rest, "/etc", 4) || !strncmp(rest, "/tmp", 4)) {
+            memmove(out, rest, strlen(rest) + 1);
+        }
+    }
+    return true;
+}
+
+static bool LCIsInside(const char *path, const char *folder) {
+    size_t length = strlen(folder);
+    return !strncmp(path, folder, length) && (path[length] == 0 || path[length] == '/');
+}
+
+static void LCAddOwnFolder(const char *path) {
+    char clean[PATH_MAX];
+    if(!path || path[0] != '/' || LCOwnFolderCount == 12) return;
+    if(LCCleanPath(path, clean) && clean[1]) LCOwnFolders[LCOwnFolderCount++] = strdup(clean);
+}
+
+// YES if `path` can't be reached and leads to the private folder instead.
+static bool LCMapPathQuietly(const char *path, char *out) {
+    if(!path || path[0] != '/') return false;
+    char clean[PATH_MAX];
+    if(!LCCleanPath(path, clean)) return false;
+    for(int i = 0; i < LCOwnFolderCount; i++) {
+        if(LCIsInside(clean, LCOwnFolders[i])) return false;
+    }
+    if(LCIsInside(clean, "/dev")) return false;
+
+    // iOS lets apps see that these exist, but not what is in them.
+    bool alwaysMap = !strcmp(clean, "/") || !strcmp(clean, "/private") || !strcmp(clean, "/var") || !strcmp(clean, "/var/mobile");
+    if(!alwaysMap) {
+        int savedErrno = errno;
+        bool reachable = access(clean, R_OK) == 0;
+        if(!reachable) {
+            char parent[PATH_MAX];
+            strlcpy(parent, clean, sizeof(parent));
+            char *slash = strrchr(parent, '/');
+            slash[slash == parent ? 1 : 0] = 0;
+            reachable = access(parent, W_OK) == 0;
+        }
+        errno = savedErrno;
+        if(reachable) return false;
+    }
+    return snprintf(out, PATH_MAX, "%s%s", LCFakeRoot, clean[1] ? clean : "") < PATH_MAX;
+}
+
+// `operation` is what the app did, for the log.
+static bool LCMapPath(const char *operation, const char *path, char *out) {
+    if(!LCMapPathQuietly(path, out)) return false;
+    int savedErrno = errno;
+    bool exists = access(out, F_OK) == 0;
+    errno = savedErrno;
+    char key[PATH_MAX + 80];
+    snprintf(key, sizeof(key), "%s %d %s", operation, exists, path);
+    LCStandInLogOnce(key, "File, %s: %s -> System Files (%s)", operation, path, exists ? "there" : "NOT there");
+    return true;
+}
+
+#define MAP(p) char p##Buffer[PATH_MAX]; const char *p##Mapped = LCMapPath(__func__ + 7, p, p##Buffer) ? p##Buffer : p
+
+static int LCFile_open(const char *path, int flags, ...) {
+    mode_t mode = 0;
+    if(flags & O_CREAT) {
+        va_list list;
+        va_start(list, flags);
+        mode = (mode_t)va_arg(list, int);
+        va_end(list);
+    }
+    MAP(path);
+    return open(pathMapped, flags, mode);
+}
+static int LCFile_creat(const char *path, mode_t mode) { MAP(path); return creat(pathMapped, mode); }
+static FILE *LCFile_fopen(const char *path, const char *mode) { MAP(path); return fopen(pathMapped, mode); }
+static int LCFile_stat(const char *path, struct stat *info) { MAP(path); return stat(pathMapped, info); }
+static int LCFile_lstat(const char *path, struct stat *info) { MAP(path); return lstat(pathMapped, info); }
+static int LCFile_statfs(const char *path, struct statfs *info) { MAP(path); return statfs(pathMapped, info); }
+static int LCFile_access(const char *path, int mode) { MAP(path); return access(pathMapped, mode); }
+static DIR *LCFile_opendir(const char *path) { MAP(path); return opendir(pathMapped); }
+static int LCFile_mkdir(const char *path, mode_t mode) { MAP(path); return mkdir(pathMapped, mode); }
+static int LCFile_rmdir(const char *path) { MAP(path); return rmdir(pathMapped); }
+static int LCFile_unlink(const char *path) { MAP(path); return unlink(pathMapped); }
+static int LCFile_remove(const char *path) { MAP(path); return remove(pathMapped); }
+static int LCFile_rename(const char *from, const char *to) { MAP(from); MAP(to); return rename(fromMapped, toMapped); }
+static int LCFile_symlink(const char *target, const char *path) { MAP(path); return symlink(target, pathMapped); }
+static ssize_t LCFile_readlink(const char *path, char *buffer, size_t size) { MAP(path); return readlink(pathMapped, buffer, size); }
+static int LCFile_chmod(const char *path, mode_t mode) { MAP(path); return chmod(pathMapped, mode); }
+static int LCFile_truncate(const char *path, off_t size) { MAP(path); return truncate(pathMapped, size); }
+static int LCFile_utimes(const char *path, const struct timeval *times) { MAP(path); return utimes(pathMapped, times); }
+static char *LCFile_realpath(const char *path, char *resolved) {
+    char mapped[PATH_MAX];
+    if(!LCMapPath("realpath", path, mapped)) return realpath(path, resolved);
+    if(access(mapped, F_OK) != 0) return NULL;
+    // The app should keep seeing the path it knows.
+    char clean[PATH_MAX];
+    LCCleanPath(path, clean);
+    if(!resolved) return strdup(clean);
+    strlcpy(resolved, clean, PATH_MAX);
+    return resolved;
+}
+
+static void LCHookFileFunctions(void) {
+    struct { void *function, *replacement; } functions[] = {
+        { open, LCFile_open }, { creat, LCFile_creat }, { fopen, LCFile_fopen },
+        { stat, LCFile_stat }, { lstat, LCFile_lstat }, { statfs, LCFile_statfs },
+        { access, LCFile_access }, { opendir, LCFile_opendir }, { mkdir, LCFile_mkdir },
+        { rmdir, LCFile_rmdir }, { unlink, LCFile_unlink }, { remove, LCFile_remove },
+        { rename, LCFile_rename }, { symlink, LCFile_symlink }, { readlink, LCFile_readlink },
+        { chmod, LCFile_chmod }, { truncate, LCFile_truncate }, { utimes, LCFile_utimes },
+        { realpath, LCFile_realpath },
+    };
+    for(size_t i = 0; i < sizeof(functions) / sizeof(functions[0]); i++) {
+        LCReplaceFunction(functions[i].function, functions[i].replacement);
+    }
+}
+
+// The path or file URL to use instead, or nil to keep the original.
+static id LCMapObject(const char *operation, id object) {
+    char mapped[PATH_MAX];
+    if([object isKindOfClass:NSString.class]) {
+        if(![object hasPrefix:@"/"] || !LCMapPath(operation, [object fileSystemRepresentation], mapped)) return nil;
+        return @(mapped);
+    }
+    if([object isKindOfClass:NSURL.class] && [object isFileURL]) {
+        NSString *path = [object path];
+        if(!path.length || !LCMapPath(operation, path.fileSystemRepresentation, mapped)) return nil;
+        return [NSURL fileURLWithPath:@(mapped) isDirectory:[object hasDirectoryPath]];
+    }
+    return nil;
+}
+
+typedef uintptr_t (*LCRawMethod)(void *, SEL, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+
+// Maps the arguments in `mask` (bit 0 = first) and passes everything else on
+// as it came. Every method used here only has pointer and integer arguments,
+// at most six, so they are all in registers on arm64.
+static void LCHookPathMethod(Class cls, const char *name, unsigned mask) {
+    SEL sel = sel_registerName(name);
+    Method method = class_getInstanceMethod(cls, sel);
+    if(!method) return;
+    LCRawMethod original = (LCRawMethod)method_getImplementation(method);
+    IMP replacement = imp_implementationWithBlock(^uintptr_t(void *receiver, uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e, uintptr_t f) {
+        uintptr_t arguments[6] = { a, b, c, d, e, f };
+        __attribute__((objc_precise_lifetime)) NSMutableArray *kept = [NSMutableArray new];
+        for(int i = 0; i < 6; i++) {
+            if(!(mask & (1u << i)) || !arguments[i]) continue;
+            id mapped = LCMapObject(name, (__bridge id)(void *)arguments[i]);
+            if(!mapped) continue;
+            [kept addObject:mapped];
+            arguments[i] = (uintptr_t)(__bridge void *)mapped;
+        }
+        return original(receiver, sel, arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5]);
+    });
+    class_replaceMethod(cls, sel, replacement, method_getTypeEncoding(method));
+}
+
+static void LCHookPathMethods(Class cls, const char *const *names, unsigned mask) {
+    for(; cls && *names; names++) LCHookPathMethod(cls, *names, mask);
+}
+
+static void LCHookFoundation(void) {
+    LCHookPathMethods(NSFileManager.class, (const char *[]){
+        "fileExistsAtPath:", "fileExistsAtPath:isDirectory:", "isReadableFileAtPath:", "isWritableFileAtPath:",
+        "isExecutableFileAtPath:", "isDeletableFileAtPath:", "contentsOfDirectoryAtPath:error:",
+        "contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:", "subpathsOfDirectoryAtPath:error:",
+        "subpathsAtPath:", "enumeratorAtPath:", "enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:",
+        "attributesOfItemAtPath:error:", "attributesOfFileSystemForPath:error:", "contentsAtPath:",
+        "createDirectoryAtPath:withIntermediateDirectories:attributes:error:",
+        "createDirectoryAtURL:withIntermediateDirectories:attributes:error:", "createFileAtPath:contents:attributes:",
+        "removeItemAtPath:error:", "removeItemAtURL:error:", "destinationOfSymbolicLinkAtPath:error:",
+        "createSymbolicLinkAtPath:withDestinationPath:error:", NULL }, 1);
+    LCHookPathMethods(NSFileManager.class, (const char *[]){ "setAttributes:ofItemAtPath:error:", NULL }, 2);
+    LCHookPathMethods(NSFileManager.class, (const char *[]){
+        "copyItemAtPath:toPath:error:", "copyItemAtURL:toURL:error:", "moveItemAtPath:toPath:error:", "moveItemAtURL:toURL:error:",
+        "linkItemAtPath:toPath:error:", "linkItemAtURL:toURL:error:", "contentsEqualAtPath:andPath:", NULL }, 3);
+
+    const char *const *make = (const char *[]){
+        "dataWithContentsOfFile:", "dataWithContentsOfFile:options:error:", "dataWithContentsOfURL:", "dataWithContentsOfURL:options:error:",
+        "stringWithContentsOfFile:encoding:error:", "stringWithContentsOfFile:usedEncoding:error:",
+        "stringWithContentsOfURL:encoding:error:", "stringWithContentsOfURL:usedEncoding:error:",
+        "dictionaryWithContentsOfFile:", "dictionaryWithContentsOfURL:", "dictionaryWithContentsOfURL:error:",
+        "arrayWithContentsOfFile:", "arrayWithContentsOfURL:", "arrayWithContentsOfURL:error:",
+        "fileHandleForReadingAtPath:", "fileHandleForWritingAtPath:", "fileHandleForUpdatingAtPath:",
+        "fileHandleForReadingFromURL:error:", "fileHandleForWritingToURL:error:", "fileHandleForUpdatingURL:error:",
+        "inputStreamWithFileAtPath:", "inputStreamWithURL:", "outputStreamToFileAtPath:append:", "outputStreamWithURL:append:",
+        "imageWithContentsOfFile:", NULL };
+    const char *const *use = (const char *[]){
+        "initWithContentsOfFile:", "initWithContentsOfFile:options:error:", "initWithContentsOfURL:", "initWithContentsOfURL:options:error:",
+        "initWithContentsOfFile:encoding:error:", "initWithContentsOfFile:usedEncoding:error:",
+        "initWithContentsOfURL:encoding:error:", "initWithContentsOfURL:usedEncoding:error:", "initWithContentsOfURL:error:",
+        "writeToFile:atomically:", "writeToFile:options:error:", "writeToFile:atomically:encoding:error:",
+        "writeToURL:atomically:", "writeToURL:options:error:", "writeToURL:atomically:encoding:error:", "writeToURL:error:", NULL };
+    for(Class cls in @[NSData.class, NSMutableData.class, NSString.class, NSMutableString.class, NSDictionary.class, NSMutableDictionary.class,
+                       NSArray.class, NSMutableArray.class, NSFileHandle.class, NSInputStream.class, NSOutputStream.class, UIImage.class]) {
+        LCHookPathMethods(object_getClass(cls), make, 1);
+        LCHookPathMethods(cls, use, 1);
+        // +alloc of these gives an object of a hidden class with its own init.
+        // Mapping twice is harmless: a mapped path is one of our own.
+        if(cls == NSFileHandle.class || cls == NSInputStream.class || cls == NSOutputStream.class || cls == UIImage.class) continue;
+        Class hidden = object_getClass([cls alloc]);
+        if(hidden != cls) LCHookPathMethods(hidden, use, 1);
+    }
+}
+
+static void LCSetUpFiles(void) {
+    LCAddOwnFolder(getenv("HOME"));
+    LCAddOwnFolder(getenv("LC_HOME_PATH"));
+    LCAddOwnFolder(getenv("LP_HOME_PATH"));
+    LCAddOwnFolder(getenv("CFFIXED_USER_HOME"));
+    LCAddOwnFolder(getenv("TMPDIR"));
+    LCAddOwnFolder(NSTemporaryDirectory().fileSystemRepresentation);
+    LCAddOwnFolder(NSUserDefaults.lcAppGroupPath.fileSystemRepresentation);
+    LCAddOwnFolder(NSBundle.mainBundle.bundlePath.fileSystemRepresentation);
+    LCAddOwnFolder(NSUserDefaults.lcMainBundle.bundlePath.fileSystemRepresentation);
+
+    const char *home = getenv("HOME");
+    if(!home) {
+        LCStandInLog("FAILED files: the app has no home folder");
+        return;
+    }
+    snprintf(LCFakeRoot, sizeof(LCFakeRoot), "%s/Documents/System Files", home);
+    // What an app expects to find when it looks around.
+    NSString *root = @(LCFakeRoot);
+    int failed = 0;
+    for(NSString *folder in @[@"Applications", @"Library", @"System", @"etc", @"tmp", @"usr", @"private/etc", @"private/tmp", @"private/var",
+                              @"var/containers/Bundle/Application", @"var/mobile/Containers/Data/Application",
+                              @"var/mobile/Containers/Shared/AppGroup", @"var/mobile/Documents", @"var/mobile/Library/Caches",
+                              @"var/mobile/Library/Preferences", @"var/mobile/Media/DCIM", @"var/mobile/Media/Downloads", @"var/root", @"var/tmp"]) {
+        if(![NSFileManager.defaultManager createDirectoryAtPath:[root stringByAppendingPathComponent:folder]
+                                    withIntermediateDirectories:YES attributes:nil error:nil]) failed++;
+    }
+    LCStandInLog("%sfiles: System Files folder is ready (%d folders couldn't be made)", failed ? "FAILED " : "OK ", failed);
+    LCHookFoundation();
+    LCHookFileFunctions();
+}
+
+#pragma mark - App list
+
+NSDictionary<NSString *, NSDictionary *> *LCDeviceApps(void) {
+    static NSDictionary *apps;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableDictionary *found = [NSMutableDictionary new];
+        NSString *group = LCStandInsOn() ? NSUserDefaults.lcAppGroupPath : nil;
+        NSDictionary *saved = group ? [NSDictionary dictionaryWithContentsOfFile:[group stringByAppendingPathComponent:@"LiveContainer/UnionInstalledApps.plist"]] : nil;
+        for(NSDictionary *app in saved[@"apps"]) {
+            if([app[@"id"] isKindOfClass:NSString.class]) found[app[@"id"]] = app;
+        }
+        if(LCStandInsOn()) {
+            LCStandInLog("%sapp list: %lu apps from this iPhone%s", found.count ? "OK " : "FAILED ", (unsigned long)found.count,
+                         found.count ? "" : " (open Union with LocalDevVPN on and this iPhone paired, then reopen this app)");
+        }
+        apps = found;
+    });
+    return apps;
+}
+
+@interface NSObject (LCAppProxyStandIn)
++ (id)applicationProxyForIdentifier:(NSString *)identifier;
+@end
+
+static id (*LCOrigProxyForIdentifier)(id, SEL, NSString *);
+
+// Looks like an LSApplicationProxy, with the details Union knows. Anything
+// else is asked of iOS's own object, which has little for apps it hides.
+@interface LCStandInAppProxy : NSObject
+@end
+
+@implementation LCStandInAppProxy {
+    NSDictionary *_app;
+    id _real;
+}
+- (instancetype)initWithApp:(NSDictionary *)app {
+    self = [super init];
+    _app = app;
+    Class cls = objc_getClass("LSApplicationProxy");
+    if(LCOrigProxyForIdentifier) _real = LCOrigProxyForIdentifier(cls, @selector(applicationProxyForIdentifier:), app[@"id"]);
+    return self;
+}
+- (NSString *)applicationIdentifier { return _app[@"id"]; }
+- (NSString *)bundleIdentifier { return _app[@"id"]; }
+- (NSString *)localizedName { return _app[@"name"] ?: _app[@"id"]; }
+- (NSString *)localizedShortName { return self.localizedName; }
+- (NSString *)itemName { return self.localizedName; }
+- (NSString *)applicationType { return _app[@"type"] ?: @"User"; }
+- (NSString *)shortVersionString { return _app[@"version"] ?: @""; }
+- (NSString *)bundleVersion { return _app[@"build"] ?: @""; }
+- (NSString *)bundleExecutable { return _app[@"executable"]; }
+- (NSString *)teamID { return _app[@"team"]; }
+- (NSArray *)claimedURLSchemes { return _app[@"schemes"] ?: @[]; }
+- (NSURL *)bundleURL { return _app[@"path"] ? [NSURL fileURLWithPath:_app[@"path"] isDirectory:YES] : nil; }
+- (NSURL *)bundleContainerURL { return self.bundleURL.URLByDeletingLastPathComponent; }
+- (NSURL *)dataContainerURL { return _app[@"container"] ? [NSURL fileURLWithPath:_app[@"container"] isDirectory:YES] : nil; }
+- (NSURL *)containerURL { return self.dataContainerURL; }
+- (NSString *)canonicalExecutablePath {
+    return _app[@"path"] && _app[@"executable"] ? [_app[@"path"] stringByAppendingPathComponent:_app[@"executable"]] : nil;
+}
+- (NSDictionary *)entitlements { return @{}; }
+- (NSDictionary *)groupContainerURLs { return @{}; }
+- (BOOL)isInstalled { return YES; }
+- (BOOL)isPlaceholder { return NO; }
+- (BOOL)isRestricted { return NO; }
+- (BOOL)isKindOfClass:(Class)cls {
+    Class proxy = objc_getClass("LSApplicationProxy");
+    return [super isKindOfClass:cls] || (proxy && [proxy isSubclassOfClass:cls]);
+}
+- (BOOL)isEqual:(id)other { return [other respondsToSelector:@selector(applicationIdentifier)] && [[other applicationIdentifier] isEqual:_app[@"id"]]; }
+- (NSUInteger)hash { return [_app[@"id"] hash]; }
+- (NSString *)description { return [NSString stringWithFormat:@"<LSApplicationProxy: %@>", _app[@"id"]]; }
+- (id)valueForUndefinedKey:(NSString *)key {
+    @try { return [_real valueForKey:key]; } @catch(NSException *exception) { return nil; }
+}
+- (BOOL)respondsToSelector:(SEL)sel { return [super respondsToSelector:sel] || [_real respondsToSelector:sel]; }
+- (id)forwardingTargetForSelector:(SEL)sel {
+    LCStandInLogOnce(sel_getName(sel), "App list: asked iOS for %s, which Union doesn't know%s", sel_getName(sel), _real ? "" : " (FAILED: iOS has nothing)");
+    return _real;
+}
+@end
+
+static NSArray *LCStandInApps(NSString *type) {
+    static NSArray *all;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableDictionary *byID = [LCDeviceApps() mutableCopy];
+        NSDictionary *inUnion = LCUnionApps();
+        for(NSString *path in inUnion) {
+            NSString *identifier = inUnion[path][@"id"];
+            if(byID[identifier]) continue;
+            NSMutableDictionary *app = [inUnion[path] mutableCopy];
+            app[@"path"] = path;
+            byID[identifier] = app;
+        }
+        NSMutableArray *proxies = [NSMutableArray new];
+        for(NSString *identifier in byID) [proxies addObject:[[LCStandInAppProxy alloc] initWithApp:byID[identifier]]];
+        all = proxies;
+    });
+    if(!type) return all;
+    return [all filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(LCStandInAppProxy *proxy, NSDictionary *bindings) {
+        return [proxy.applicationType isEqualToString:type];
+    }]];
+}
+
+static LCStandInAppProxy *LCStandInApp(NSString *identifier) {
+    for(LCStandInAppProxy *proxy in LCStandInApps(nil)) {
+        if([proxy.applicationIdentifier isEqual:identifier]) return proxy;
+    }
+    return nil;
+}
+
+// 0 = user apps, 1 = system apps.
+static NSString *LCTypeName(NSUInteger type) {
+    return type == 0 ? @"User" : type == 1 ? @"System" : nil;
+}
+
+static IMP LCHookMethod(Class cls, const char *name, id block) {
+    SEL sel = sel_registerName(name);
+    Method method = class_getInstanceMethod(cls, sel);
+    if(!method) {
+        LCStandInLog("Note: this iOS has no %s", name);
+        return NULL;
+    }
+    IMP original = method_getImplementation(method);
+    class_replaceMethod(cls, sel, imp_implementationWithBlock(block), method_getTypeEncoding(method));
+    return original;
+}
+
+// Only for the guest's own calls: iOS's code needs the real object.
+static id LCProxyForIdentifier(id self, SEL _cmd, NSString *identifier) {
+    if(LCIsGuestImage(__builtin_return_address(0)) && ![identifier isEqual:NSBundle.mainBundle.bundleIdentifier]) {
+        id proxy = LCStandInApp(identifier);
+        if(proxy) return proxy;
+    }
+    return LCOrigProxyForIdentifier(self, _cmd, identifier);
+}
+
+static void LCSetUpAppList(void) {
+    Class proxy = objc_getClass("LSApplicationProxy");
+    Method method = class_getClassMethod(proxy, @selector(applicationProxyForIdentifier:));
+    if(method) {
+        LCOrigProxyForIdentifier = (id (*)(id, SEL, NSString *))method_getImplementation(method);
+        class_replaceMethod(object_getClass(proxy), @selector(applicationProxyForIdentifier:), (IMP)LCProxyForIdentifier, method_getTypeEncoding(method));
+    }
+
+    Class workspace = objc_getClass("LSApplicationWorkspace");
+    if(!workspace) {
+        LCStandInLog("FAILED app list: iOS has no LSApplicationWorkspace here");
+        return;
+    }
+    for(NSString *name in @[@"allApplications", @"allInstalledApplications"]) {
+        LCHookMethod(workspace, name.UTF8String, ^NSArray *(id self) { return LCStandInApps(nil); });
+    }
+    LCHookMethod(workspace, "applicationsOfType:", ^NSArray *(id self, NSUInteger type) { return LCStandInApps(LCTypeName(type)); });
+    for(NSString *name in @[@"enumerateApplicationsOfType:block:", @"enumerateBundlesOfType:block:"]) {
+        LCHookMethod(workspace, name.UTF8String, ^(id self, NSUInteger type, void (^block)(id)) {
+            if(!block) return;
+            for(id app in LCStandInApps(LCTypeName(type))) block(app);
+        });
+    }
+    __block BOOL (*installed)(id, SEL, NSString *) = NULL;
+    installed = (BOOL (*)(id, SEL, NSString *))LCHookMethod(workspace, "applicationIsInstalled:", ^BOOL(id self, NSString *identifier) {
+        return LCStandInApp(identifier) != nil || (installed && installed(self, sel_registerName("applicationIsInstalled:"), identifier));
+    });
+}
+
+#pragma mark - Installing
+
+@interface NSObject (LCSharedUtilsLaunch)
++ (BOOL)launchToGuestAppWithURL:(NSURL *)url;
+@end
+
+static NSString *LCGuestName(void) {
+    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+    return info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"] ?: @"This app";
+}
+
+// Leaves the request for Union (UnionInstallRequests.swift) and opens it.
+// Union asks again before it installs anything.
+static void LCSendInstallRequest(NSString *source) {
+    LCStandInLog("Install: handing it to Union");
+    [NSUserDefaults.lcSharedDefaults setObject:@{ @"source": source, @"from": LCGuestName(), @"date": NSDate.date } forKey:@"UnionInstallRequest"];
+    LCNoteOnMain(^{
+        NSString *scheme = NSUserDefaults.lcAppUrlScheme ?: @"union";
+        if(NSUserDefaults.isLiveProcess) {
+            if([scheme isEqualToString:@"liveprocess"]) scheme = @"union";
+            NSURL *url = [NSURL URLWithString:[scheme stringByAppendingString:@"://union-install"]];
+            [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+        } else {
+            NSURL *url = [NSURL URLWithString:[scheme stringByAppendingString:@"://livecontainer-launch?bundle-name=ui"]];
+            [NSUserDefaults.lcUserDefaults setBool:NO forKey:@"LCOpenSideStore"];
+            [NSClassFromString(@"LCSharedUtils") launchToGuestAppWithURL:url];
+        }
+    });
+}
+
+static NSString *LCInstallQuestion(void) {
+    return [NSString stringWithFormat:@"“%@” wants to install an app. Union can sign it with your Apple Account and install it. This opens Union.", LCGuestName()];
+}
+
+static BOOL LCInstallFile(NSString *path) {
+    if(![NSFileManager.defaultManager isReadableFileAtPath:path] || !NSUserDefaults.lcAppGroupPath) {
+        LCStandInLog("FAILED install: can't read %s", path.UTF8String);
+        return NO;
+    }
+    // Copied right away: the app may delete its file when this returns.
+    NSString *inbox = [NSUserDefaults.lcAppGroupPath stringByAppendingPathComponent:@"LiveContainer/UnionInstallInbox"];
+    [NSFileManager.defaultManager createDirectoryAtPath:inbox withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *copy = [inbox stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"ipa"]];
+    NSError *error = nil;
+    if(![NSFileManager.defaultManager copyItemAtPath:path toPath:copy error:&error]) {
+        LCStandInLog("FAILED install: couldn't copy the app: %s", error.localizedDescription.UTF8String ?: "?");
+        return NO;
+    }
+    LCAskUser(@"Install with Union?", LCInstallQuestion(), @[@"Open Union", @"Cancel"], ^(NSInteger index) {
+        if(index == 0) LCSendInstallRequest([NSURL fileURLWithPath:copy].absoluteString);
+        else [NSFileManager.defaultManager removeItemAtPath:copy error:nil];
+    });
+    return YES;
+}
+
+static BOOL LCInstallObject(id package) {
+    if([package isKindOfClass:NSURL.class]) package = [package isFileURL] ? [package path] : nil;
+    return [package isKindOfClass:NSString.class] && LCInstallFile(package);
+}
+
+static int LCMobileInstallationInstall(CFStringRef path, CFDictionaryRef options, void *callback, void *context) {
+    return LCInstallObject((__bridge NSString *)path) ? 0 : -1;
+}
+
+static void LCSetUpInstalling(void) {
+    Class workspace = objc_getClass("LSApplicationWorkspace");
+    if(workspace) {
+        LCHookMethod(workspace, "installApplication:withOptions:", ^BOOL(id self, id package, id options) { return LCInstallObject(package); });
+        for(NSString *name in @[@"installApplication:withOptions:error:", @"installApplication:withOptions:error:usingBlock:"]) {
+            LCHookMethod(workspace, name.UTF8String, ^BOOL(id self, id package, id options, NSError *__autoreleasing *error) {
+                if(LCInstallObject(package)) return YES;
+                if(error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadUnknownError userInfo:nil];
+                return NO;
+            });
+        }
+    }
+    void *installer = dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation", RTLD_LAZY);
+    if(installer) LCReplaceFunction(dlsym(installer, "MobileInstallationInstall"), LCMobileInstallationInstall);
+}
+
+// What to install, or nil if this isn't an install link.
+static NSString *LCInstallLinkSource(NSURL *url) {
+    if(!NSUserDefaults.lcGuestAppId || NSUserDefaults.isSideStore) return nil;
+    NSString *scheme = url.scheme.lowercaseString;
+    if([scheme isEqualToString:@"itms-services"]) return url.absoluteString;
+    if(![@[@"sidestore", @"altstore", @"altstore-classic", @"apple-magnifier"] containsObject:scheme ?: @""]) return nil;
+    if(![url.host.lowercaseString isEqualToString:@"install"]) return nil;
+    for(NSURLQueryItem *item in [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO].queryItems) {
+        NSString *link = [item.name.lowercaseString isEqualToString:@"url"] ? item.value : nil;
+        if([link.lowercaseString hasPrefix:@"https://"] || [link.lowercaseString hasPrefix:@"http://"]) return link;
+    }
+    return nil;
+}
+
+BOOL LCIsInstallLink(NSURL *url) {
+    return LCInstallLinkSource(url) != nil;
+}
+
+BOOL LCHandleInstallLink(NSURL *url, void (^completion)(BOOL)) {
+    static NSURL *openAsUsual; // main thread only
+    NSString *source = LCInstallLinkSource(url);
+    if(!source) return NO;
+    if(NSThread.isMainThread && [openAsUsual isEqual:url]) {
+        openAsUsual = nil;
+        return NO;
+    }
+    LCAskUser(@"Install with Union?", LCInstallQuestion(), @[@"Open Union", @"Open Link Normally", @"Cancel"], ^(NSInteger index) {
+        if(index == 0) {
+            LCSendInstallRequest(source);
+        } else if(index == 1) {
+            openAsUsual = url;
+            [UIApplication.sharedApplication openURL:url options:@{} completionHandler:completion];
+            openAsUsual = nil;
+            return;
+        }
+        if(completion) completion(index == 0);
+    });
+    return YES;
+}
+
+#pragma mark - Entitlement checks
+
+static CFTypeRef (*LCOrigEntitlement)(CFTypeRef, CFStringRef, CFErrorRef *);
+static CFTypeRef LCEntitlement(CFTypeRef task, CFStringRef name, CFErrorRef *error) {
+    NSDictionary *original = NSUserDefaults.guestAppInfo[@"UnionEntitlements"];
+    id value = name && [original isKindOfClass:NSDictionary.class] ? original[(__bridge NSString *)name] : nil;
+    const char *text = [(__bridge NSString *)name UTF8String] ?: "?";
+    LCStandInLogOnce(text, "Permission check %s: %s", text, value ? "answered yes" : "the app wasn't made with it, asked iOS");
+    return value ? CFBridgingRetain(value) : LCOrigEntitlement(task, name, error);
+}
+
+static void LCSetUpEntitlements(void) {
+    LCOrigEntitlement = dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
+    if(LCOrigEntitlement) LCReplaceFunction(LCOrigEntitlement, LCEntitlement);
+    NSDictionary *original = NSUserDefaults.guestAppInfo[@"UnionEntitlements"];
+    LCStandInLog("%spermission checks: %lu known from the original app", LCOrigEntitlement ? "OK " : "FAILED ",
+                 [original isKindOfClass:NSDictionary.class] ? (unsigned long)original.count : 0UL);
+}
+
+__attribute__((constructor))
+static void LCSystemStandInsInit(void) {
+    if(!LCStandInsOn()) return;
+    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+    LCStandInLog("%s %s, iOS %s, %s", [NSString stringWithFormat:@"%@", info[@"CFBundleIdentifier"]].UTF8String,
+                 [NSString stringWithFormat:@"%@", info[@"CFBundleShortVersionString"]].UTF8String,
+                 UIDevice.currentDevice.systemVersion.UTF8String, NSUserDefaults.isLiveProcess ? "multitask" : "full screen");
+    LCSetUpFiles();
+    LCSetUpAppList();
+    LCSetUpInstalling();
+    LCSetUpEntitlements();
+    LCStandInLog("Setup finished, the app starts now");
+}

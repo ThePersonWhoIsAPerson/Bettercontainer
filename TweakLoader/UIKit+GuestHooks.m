@@ -4,6 +4,7 @@
 #import "../LiveContainer/utils.h"
 #import <LocalAuthentication/LocalAuthentication.h>
 #import "Localization.h"
+#import "SystemAppSubstitutes.h"
 #import <objc/message.h>
 
 void LCShowAlert(NSString* message);
@@ -683,7 +684,7 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 }
 
 - (void)hook_openURL:(NSURL *)url options:(NSDictionary<NSString *,id> *)options completionHandler:(void (^)(_Bool))completion {
-    if(LCForwardStikDebugJITRequest(url, completion)) {
+    if(LCForwardStikDebugJITRequest(url, completion) || LCHandleInstallLink(url, completion)) {
         return;
     }
     if(NSUserDefaults.isSideStore && ![url.scheme isEqualToString:@"union"]) {
@@ -705,7 +706,7 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
     }
 }
 - (BOOL)hook_canOpenURL:(NSURL *) url {
-    return LCIsStikDebugURL(url) || canAppOpenItself(url) || shouldRedirectOpenURLToHost(url) || [self hook_canOpenURL:url];
+    return LCIsStikDebugURL(url) || LCIsInstallLink(url) || canAppOpenItself(url) || shouldRedirectOpenURLToHost(url) || [self hook_canOpenURL:url];
 }
 
 - (void)hook_setDelegate:(id<UIApplicationDelegate>)delegate {
@@ -772,7 +773,7 @@ static LCControlAppURLHandling LCHandleControlAppURL(NSURL *url, NSString** modi
 }
 
 - (void)hook_openURL:(NSURL *)url options:(UISceneOpenExternalURLOptions *)options completionHandler:(void (^)(BOOL success))completion {
-    if(LCForwardStikDebugJITRequest(url, completion)) {
+    if(LCForwardStikDebugJITRequest(url, completion) || LCHandleInstallLink(url, completion)) {
         return;
     }
     BOOL openSelf = canAppOpenItself(url);

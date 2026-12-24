@@ -19,12 +19,97 @@
 @import UIKit;
 @import ObjectiveC;
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <os/lock.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 #import "../LiveContainer/utils.h"
+#import "SystemAppSubstitutes.h"
 
 // In LiveContainerShared, looked up at runtime like the rest of LCSharedUtils.
 @interface NSObject (LCSystemAppSubstitutes)
 + (void)rebindSymbol:(void *)replacee to:(void *)replacement onlyIn:(bool (*)(const void *header))filter;
 @end
+
+#pragma mark - Log
+
+// LiveContainer/UnionStandInLogs/<app folder>.log in the app group. Each line
+// is written at once, so the last one shows where a crash happened. The log
+// starts over when the app is opened; the one before is kept as .old.log.
+static int LCLogFile(void) {
+    static int file = -1;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *group = NSUserDefaults.lcAppGroupPath;
+        NSString *app = NSBundle.mainBundle.bundlePath.lastPathComponent;
+        if(!group || !app.length) return;
+        NSString *folder = [group stringByAppendingPathComponent:@"LiveContainer/UnionStandInLogs"];
+        [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *path = [folder stringByAppendingPathComponent:[app stringByAppendingString:@".log"]];
+        rename(path.fileSystemRepresentation, [folder stringByAppendingPathComponent:[app stringByAppendingString:@".old.log"]].fileSystemRepresentation);
+        file = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+    });
+    return file;
+}
+
+static void LCLogWrite(const char *format, va_list list) {
+    static _Atomic long written = 0;
+    int savedErrno = errno;
+    int file = LCLogFile();
+    if(file >= 0 && written < 512 * 1024) {
+        char line[2048];
+        time_t now = time(NULL);
+        struct tm parts;
+        localtime_r(&now, &parts);
+        size_t length = strftime(line, sizeof(line), "%H:%M:%S  ", &parts);
+        int added = vsnprintf(line + length, sizeof(line) - length - 1, format, list);
+        if(added > 0) {
+            length += (size_t)added < sizeof(line) - length - 1 ? (size_t)added : sizeof(line) - length - 2;
+            line[length++] = '\n';
+            written += length;
+            (void)!write(file, line, length);
+        }
+    }
+    errno = savedErrno;
+}
+
+void LCStandInLog(const char *format, ...) {
+    va_list list;
+    va_start(list, format);
+    LCLogWrite(format, list);
+    va_end(list);
+}
+
+void LCStandInLogOnce(const char *key, const char *format, ...) {
+    // A small set of hashes. When it is full, new keys are left out.
+    static uint64_t seen[4096];
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    uint64_t hash = 14695981039346656037ULL;
+    for(const char *c = key; *c; c++) hash = (hash ^ (uint8_t)*c) * 1099511628211ULL;
+    hash |= 1;
+    bool isNew = false;
+    os_unfair_lock_lock(&lock);
+    for(int i = 0; i < 64; i++) {
+        uint64_t *slot = &seen[(hash + i) % 4096];
+        if(*slot == hash) break;
+        if(*slot == 0) {
+            *slot = hash;
+            isNew = true;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&lock);
+    if(!isNew) return;
+    va_list list;
+    va_start(list, format);
+    LCLogWrite(format, list);
+    va_end(list);
+}
 
 #pragma mark - Pop-ups
 
@@ -44,6 +129,7 @@ static const CFOptionFlags LCNoteSecureTextFieldFlag = 1UL << 16; // << field in
 @property(nonatomic) CFOptionFlags flags;
 @property(nonatomic, copy) NSDictionary *responseInfo;
 @property(nonatomic) LCNoteCallback callback;
+@property(nonatomic, copy) void (^answer)(CFOptionFlags response);
 @end
 
 @implementation LCGuestNotification {
@@ -73,7 +159,7 @@ static const CFOptionFlags LCNoteSecureTextFieldFlag = 1UL << 16; // << field in
     if(_source) CFRelease(_source);
 }
 
-static void LCNoteOnMain(void (^block)(void)) {
+void LCNoteOnMain(void (^block)(void)) {
     if(NSThread.isMainThread) block();
     else dispatch_async(dispatch_get_main_queue(), block);
 }
@@ -175,6 +261,7 @@ static NSArray *LCNoteList(id value) {
     _window.windowLevel = UIWindowLevelAlert + 1;
     [_window makeKeyAndVisible];
     [_window.rootViewController presentViewController:_alert animated:YES completion:nil];
+    LCStandInLog("Pop-up shown: %s", _alert.title.UTF8String ?: _alert.message.UTF8String ?: "(no text)");
 }
 
 - (void)addButton:(NSString *)title response:(CFOptionFlags)response {
@@ -206,6 +293,7 @@ static NSArray *LCNoteList(id value) {
     [_condition lock];
     _responseInfo = texts.count ? @{@"TextFieldValues": texts} : @{};
     _response = response;
+    LCStandInLog("Pop-up answered: button %lu (3 = cancelled or timed out)", (unsigned long)response);
     _finished = YES;
     CFRunLoopSourceRef source = _source;
     _source = NULL;
@@ -218,6 +306,9 @@ static NSArray *LCNoteList(id value) {
         for(id runLoop in runLoops) CFRunLoopWakeUp((__bridge CFRunLoopRef)runLoop);
         CFRelease(source);
     }
+    void (^answer)(CFOptionFlags) = _answer;
+    _answer = nil;
+    if(answer) answer(response);
 }
 
 // Returns NO if there was no answer in time, or if waiting could never end.
@@ -226,7 +317,10 @@ static NSArray *LCNoteList(id value) {
     if(NSThread.isMainThread) {
         // Before the app has a window nothing can be shown, and waiting here
         // would stop it from ever getting one.
-        if(!self.isFinished && !_window) return NO;
+        if(!self.isFinished && !_window) {
+            LCStandInLog("FAILED pop-up: the app waits for an answer before it has a window");
+            return NO;
+        }
         while(!self.isFinished && end.timeIntervalSinceNow > 0) {
             @autoreleasepool {
                 [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
@@ -363,6 +457,19 @@ static SInt32 LCNoteDisplayAlert(CFTimeInterval timeout, CFOptionFlags flags, CF
     return answered ? 0 : -1;
 }
 
+void LCAskUser(NSString *title, NSString *message, NSArray<NSString *> *buttons, void (^answer)(NSInteger index)) {
+    NSMutableDictionary *info = [NSMutableDictionary new];
+    info[@"AlertHeader"] = title;
+    info[@"AlertMessage"] = message;
+    NSArray *keys = @[@"DefaultButtonTitle", @"AlternateButtonTitle", @"OtherButtonTitle"];
+    for(NSUInteger i = 0; i < buttons.count && i < keys.count; i++) info[keys[i]] = buttons[i];
+    LCGuestNotification *note = [[LCGuestNotification alloc] initWithInfo:info flags:0];
+    note.answer = ^(CFOptionFlags response) {
+        answer(response == LCNoteResponseCancel ? -1 : (NSInteger)response);
+    };
+    [note showWithTimeout:0];
+}
+
 #pragma mark - Opening other apps
 
 @interface NSObject (LCAppProxy)
@@ -370,8 +477,7 @@ static SInt32 LCNoteDisplayAlert(CFTimeInterval timeout, CFOptionFlags flags, CF
 - (NSArray *)claimedURLSchemes;
 @end
 
-// The folder name of the app in Union with this bundle ID, or nil.
-static NSString *LCUnionAppFolder(NSString *bundleID) {
+NSDictionary<NSString *, NSDictionary *> *LCUnionApps(void) {
     NSMutableArray *roots = [NSMutableArray new];
     const char *home = getenv("LC_HOME_PATH");
     if(home) [roots addObject:[@(home) stringByAppendingPathComponent:@"Documents/Applications"]];
@@ -379,18 +485,32 @@ static NSString *LCUnionAppFolder(NSString *bundleID) {
     if(group) [roots addObject:[group stringByAppendingPathComponent:@"LiveContainer/Applications"]];
 
     BOOL hideStrictly = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCStrictHiding"];
+    NSMutableDictionary *apps = [NSMutableDictionary new];
     for(NSString *root in roots) {
         for(NSString *folder in [NSFileManager.defaultManager contentsOfDirectoryAtPath:root error:nil]) {
             if(![folder.pathExtension isEqualToString:@"app"]) continue;
             NSString *path = [root stringByAppendingPathComponent:folder];
             NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"Info.plist"]];
             NSDictionary *lcInfo = [NSDictionary dictionaryWithContentsOfFile:[path stringByAppendingPathComponent:@"LCAppInfo.plist"]];
-            NSString *identifier = lcInfo[@"LCOrignalBundleIdentifier"] ?: info[@"CFBundleIdentifier"];
-            if(![identifier isEqual:bundleID]) continue;
             // Don't tell apps about ones the user hid.
             if(hideStrictly && [lcInfo[@"isHidden"] boolValue]) continue;
-            return folder;
+            NSMutableDictionary *app = [NSMutableDictionary new];
+            app[@"id"] = lcInfo[@"LCOrignalBundleIdentifier"] ?: info[@"CFBundleIdentifier"];
+            app[@"name"] = info[@"CFBundleDisplayName"] ?: info[@"CFBundleName"];
+            app[@"version"] = info[@"CFBundleShortVersionString"];
+            app[@"build"] = info[@"CFBundleVersion"];
+            app[@"executable"] = info[@"CFBundleExecutable"];
+            if(app[@"id"]) apps[path] = app;
         }
+    }
+    return apps;
+}
+
+// The folder name of the app in Union with this bundle ID, or nil.
+static NSString *LCUnionAppFolder(NSString *bundleID) {
+    NSDictionary *apps = LCUnionApps();
+    for(NSString *path in apps) {
+        if([apps[path][@"id"] isEqual:bundleID]) return path.lastPathComponent;
     }
     return nil;
 }
@@ -419,12 +539,14 @@ static NSURL *LCLinkForApp(NSString *bundleID) {
     });
     if(links[bundleID]) return [NSURL URLWithString:links[bundleID]];
 
-    // iOS may keep this from Union, and then there is no link to use.
+    // From Union's own list if this app may see it. Otherwise iOS is asked,
+    // which may keep it from Union, and then there is no link to use.
+    id schemes = LCDeviceApps()[bundleID][@"schemes"];
     Class proxyClass = objc_getClass("LSApplicationProxy");
-    if(![proxyClass respondsToSelector:@selector(applicationProxyForIdentifier:)]) return nil;
-    id proxy = [proxyClass applicationProxyForIdentifier:bundleID];
-    if(![proxy respondsToSelector:@selector(claimedURLSchemes)]) return nil;
-    id schemes = [proxy claimedURLSchemes];
+    if(!schemes && [proxyClass respondsToSelector:@selector(applicationProxyForIdentifier:)]) {
+        id proxy = [proxyClass applicationProxyForIdentifier:bundleID];
+        if([proxy respondsToSelector:@selector(claimedURLSchemes)]) schemes = [proxy claimedURLSchemes];
+    }
     if(![schemes isKindOfClass:NSArray.class]) return nil;
     NSString *scheme = nil;
     for(id candidate in schemes) {
@@ -439,13 +561,16 @@ static NSURL *LCLinkForApp(NSString *bundleID) {
 
 static void LCOpenLink(NSURL *url) {
     LCNoteOnMain(^{
-        [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+        [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL success) {
+            LCStandInLog("%sopening link %s://", success ? "OK " : "FAILED ", url.scheme.UTF8String ?: "?");
+        }];
     });
 }
 
 static BOOL LCOpenAppInUnion(NSString *bundleID) {
     if([bundleID isEqualToString:NSBundle.mainBundle.bundleIdentifier]) return YES; // already open
     NSString *folder = LCUnionAppFolder(bundleID);
+    LCStandInLog("Open app %s: %s", bundleID.UTF8String, folder ? "it is in Union" : "not in Union, asking iOS");
     if(!folder) return NO;
     // Union's usual link for this: it handles locked apps, apps already
     // running in multitask, and asking before it switches.
@@ -461,7 +586,10 @@ static BOOL LCOpenAppInUnion(NSString *bundleID) {
 
 static BOOL LCOpenAppWithLink(NSString *bundleID) {
     NSURL *link = LCLinkForApp(bundleID);
-    if(!link) return NO;
+    if(!link) {
+        LCStandInLog("FAILED to open app %s: iOS refused and no link is known", bundleID.UTF8String);
+        return NO;
+    }
     LCOpenLink(link);
     return YES;
 }
@@ -500,19 +628,32 @@ static int LCSBSLaunchWithOptions(CFStringRef identifier, CFDictionaryRef option
 
 #pragma mark - Setup
 
-static char LCGuestFolder[PATH_MAX]; // "/Name.app/"
-
 // Called from dyld for each image: only the guest app's own code is changed.
-static bool LCIsGuestImage(const void *header) {
+bool LCIsGuestImage(const void *address) {
+    static char folder[PATH_MAX]; // "/Name.app/"
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *name = NSBundle.mainBundle.bundlePath.lastPathComponent;
+        if(name.length) snprintf(folder, sizeof(folder), "/%s/", name.fileSystemRepresentation);
+    });
     Dl_info info;
-    return dladdr(header, &info) && info.dli_fname && strstr(info.dli_fname, LCGuestFolder);
+    return folder[0] && dladdr(address, &info) && info.dli_fname && strstr(info.dli_fname, folder);
+}
+
+void LCReplaceFunction(void *function, void *replacement) {
+    Class utils = NSClassFromString(@"LCSharedUtils");
+    if(!function || ![utils respondsToSelector:@selector(rebindSymbol:to:onlyIn:)]) {
+        LCStandInLog("FAILED to replace a function: %s", function ? "Union is missing the hook" : "iOS doesn't have it");
+        return;
+    }
+    [utils rebindSymbol:function to:replacement onlyIn:LCIsGuestImage];
 }
 
 static void LCReplace(void *handle, const char *name, void *replacement, void **original) {
     void *function = dlsym(handle, name);
     if(!function) return;
     if(original) *original = function;
-    [NSClassFromString(@"LCSharedUtils") rebindSymbol:function to:replacement onlyIn:LCIsGuestImage];
+    LCReplaceFunction(function, replacement);
 }
 
 __attribute__((constructor))
@@ -521,11 +662,6 @@ static void LCSystemAppSubstitutesInit(void) {
 
     Method open = class_getInstanceMethod(objc_getClass("LSApplicationWorkspace"), @selector(openApplicationWithBundleID:));
     if(open) LCOrigOpenApplication = (void *)method_setImplementation(open, (IMP)LCOpenApplication);
-
-    if(![NSClassFromString(@"LCSharedUtils") respondsToSelector:@selector(rebindSymbol:to:onlyIn:)]) return;
-    NSString *folder = NSBundle.mainBundle.bundlePath.lastPathComponent;
-    if(!folder.length) return;
-    snprintf(LCGuestFolder, sizeof(LCGuestFolder), "/%s/", folder.fileSystemRepresentation);
 
     // All of them or none: the app passes our objects to the others.
     struct { const char *name; void *replacement; } notes[] = {

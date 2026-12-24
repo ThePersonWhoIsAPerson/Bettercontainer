@@ -752,6 +752,13 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
             finalNewApp.spoofSDKVersion = true
         }
         finalNewApp.installationDate = Date.now
+        // Union: remember what the app was made with; signing it again drops that.
+        if let info = finalNewApp.info() {
+            let previous = appToReplace?.appInfo.info()?["UnionStandIns"] as? Bool
+            info["UnionStandIns"] = previous ?? compatibility.needsStandIns
+            info["UnionEntitlements"] = compatibility.entitlements
+            finalNewApp.save()
+        }
         
         DispatchQueue.main.async {
             if let appToReplace {

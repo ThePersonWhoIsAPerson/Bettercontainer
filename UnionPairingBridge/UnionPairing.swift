@@ -256,7 +256,8 @@ public func union_device_info(_ pairingPath: UnsafePointer<CChar>, _ host: Unsaf
 }
 
 /// Every app on this iPhone, from installation_proxy (StikDebug's way).
-/// Returns malloc'd JSON {"ok":true,"apps":[{"id","name","debuggable","type"}]}.
+/// Returns malloc'd JSON {"ok":true,"apps":[{"id","name","debuggable","type","team"}]},
+/// with "version", "build", "path", "container", "executable" and "schemes" when known.
 @_cdecl("union_device_apps")
 public func union_device_apps(_ pairingPath: UnsafePointer<CChar>, _ host: UnsafePointer<CChar>, _ port: UInt16) -> UnsafeMutablePointer<CChar>? {
     do {
@@ -299,8 +300,16 @@ public func union_device_apps(_ pairingPath: UnsafePointer<CChar>, _ host: Unsaf
                    let dot = appID.firstIndex(of: ".") {
                     team = String(appID[..<dot])
                 }
-                apps.append(["id": id, "name": name, "type": type, "team": team,
-                             "debuggable": entitlements?["get-task-allow"] as? Bool ?? false])
+                var app: [String: Any] = ["id": id, "name": name, "type": type, "team": team,
+                                          "debuggable": entitlements?["get-task-allow"] as? Bool ?? false]
+                for (key, source) in [("version", "CFBundleShortVersionString"), ("build", "CFBundleVersion"), ("path", "Path"),
+                                      ("container", "Container"), ("executable", "CFBundleExecutable")] {
+                    if let value = info[source] as? String { app[key] = value }
+                }
+                let schemes = (info["CFBundleURLTypes"] as? [[String: Any]] ?? [])
+                    .flatMap { $0["CFBundleURLSchemes"] as? [String] ?? [] }
+                if !schemes.isEmpty { app["schemes"] = schemes }
+                apps.append(app)
             }
         }
         return jsonString(["ok": true, "apps": apps])
