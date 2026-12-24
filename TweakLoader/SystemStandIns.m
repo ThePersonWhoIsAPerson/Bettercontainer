@@ -779,13 +779,77 @@ static BOOL LCInstallObject(id package) {
     return [package isKindOfClass:NSString.class] && LCInstallFile(package);
 }
 
-// Sileo/apt downloaded a .deb and asked apt-get/dpkg to install it. There is no
-// apt-get here, so hand the package to Union's own installer instead. Prefers an
-// explicit .deb path in the command (dpkg -i); otherwise takes the largest .deb
-// apt just downloaded into the fake-root archives — that's the app package; its
-// small dependency debs are libraries Union bundles on its own. Union then asks
-// before installing, and an app .deb installs while a tweak/CLI .deb shows the
-// inspector (no install) since it would need a jailbreak to do anything.
+// One field value out of a deb-control / Packages stanza ("Key: value").
+static NSString *LCStanzaField(NSString *stanza, NSString *key) {
+    NSString *prefix = [key stringByAppendingString:@": "];
+    for(NSString *line in [stanza componentsSeparatedByString:@"\n"]) {
+        if([line hasPrefix:prefix])
+            return [[line substringFromIndex:prefix.length] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    }
+    return nil;
+}
+
+// The repo base URLs the app configured (Sileo/Zebra write them into apt's
+// sources dirs). A package's Filename is relative to one of these.
+static NSArray<NSString*> *LCAptRepoBases(void) {
+    NSMutableArray *bases = [NSMutableArray array];
+    if(!LCFakeRoot[0]) return bases;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for(NSString *rel in @[@"etc/apt/sources.list.d", @"etc/apt/sileo.list.d",
+                           @"var/jb/etc/apt/sources.list.d", @"var/jb/etc/apt/sileo.list.d"]) {
+        NSString *dir = [@(LCFakeRoot) stringByAppendingPathComponent:rel];
+        for(NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil] ?: @[]) {
+            NSString *text = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:name]
+                                                       encoding:NSUTF8StringEncoding error:nil];
+            if(!text) continue;
+            for(NSString *tok in [text componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet])
+                if(([tok hasPrefix:@"http://"] || [tok hasPrefix:@"https://"]) && ![bases containsObject:tok])
+                    [bases addObject:tok];
+        }
+    }
+    return bases;
+}
+
+// Download the package's .deb (trying each repo base), save it to the shared
+// inbox, and hand it to Union's installer. Runs off the caller's thread.
+static void LCDownloadDebAndHandoff(NSString *filename, NSArray<NSString*> *bases) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray<NSString*> *tries = [NSMutableArray array];
+    if([filename hasPrefix:@"http://"] || [filename hasPrefix:@"https://"]) {
+        [tries addObject:filename];
+    } else {
+        NSString *fn = [filename hasPrefix:@"/"] ? [filename substringFromIndex:1] : filename;
+        for(NSString *b in bases) {
+            NSString *base = [b hasSuffix:@"/"] ? [b substringToIndex:b.length-1] : b;
+            [tries addObject:[NSString stringWithFormat:@"%@/%@", base, fn]];
+        }
+    }
+    NSData *deb = nil; NSString *usedURL = nil;
+    for(NSString *s in tries) {
+        NSURL *u = [NSURL URLWithString:s];
+        if(!u) u = [NSURL URLWithString:[s stringByAddingPercentEncodingWithAllowedCharacters:NSCharacterSet.URLQueryAllowedCharacterSet] ?: @""];
+        if(!u) continue;
+        NSData *d = [NSData dataWithContentsOfURL:u options:0 error:nil];
+        if(d.length > 8 && memcmp(d.bytes, "!<arch>\n", 8) == 0) { deb = d; usedURL = s; break; }  // ar magic = a real .deb
+    }
+    if(!deb) { LCStandInLog("apt install: couldn't download the .deb (tried %lu source%s)", (unsigned long)tries.count, tries.count==1?"":"s"); return; }
+
+    NSString *inbox = [NSUserDefaults.lcAppGroupPath stringByAppendingPathComponent:@"LiveContainer/UnionInstallInbox"];
+    [fm createDirectoryAtPath:inbox withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *copy = [inbox stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"deb"]];
+    if(![deb writeToFile:copy atomically:YES]) { LCStandInLog("apt install: couldn't save the downloaded .deb"); return; }
+    LCStandInLog("apt install: downloaded %s, handing to Union", usedURL.lastPathComponent.UTF8String);
+    LCSendInstallRequest([NSURL fileURLWithPath:copy].absoluteString);
+}
+
+// Sileo/apt can't really install here: it shells out to apt-get/dpkg, which need
+// root + dpkg. But it has already written the repo Packages lists to disk, and a
+// .deb is just an HTTPS download. So when it asks to install a package, look that
+// package up in the saved lists, fetch its .deb ourselves, and hand it to Union's
+// own installer. Order: an explicit .deb path (dpkg -i), then a .deb already in
+// apt's cache, then download it from the repo. Union asks again before installing;
+// an app .deb installs, a tweak/CLI .deb only opens the inspector (it would need a
+// real jailbreak to do anything).
 static BOOL LCHandlePackageInstall(char *const argv[]) {
     if(!NSUserDefaults.lcAppGroupPath) { LCStandInLog("apt install: no app group, can't hand over"); return NO; }
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -800,13 +864,10 @@ static BOOL LCHandlePackageInstall(char *const argv[]) {
         if(sz >= bestSize) { bestSize = sz; best = arg; }
     }
 
-    // 2) otherwise the freshly downloaded debs in apt's archives cache
+    // 2) a .deb already sitting in apt's archives cache
     if(!best && LCFakeRoot[0]) {
-        NSArray<NSString*> *dirs = @[
-            [@(LCFakeRoot) stringByAppendingPathComponent:@"var/cache/apt/archives"],
-            [@(LCFakeRoot) stringByAppendingPathComponent:@"var/jb/var/cache/apt/archives"],
-        ];
-        for(NSString *dir in dirs) {
+        for(NSString *rel in @[@"var/cache/apt/archives", @"var/jb/var/cache/apt/archives"]) {
+            NSString *dir = [@(LCFakeRoot) stringByAppendingPathComponent:rel];
             for(NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil] ?: @[]) {
                 if(![name.pathExtension isEqualToString:@"deb"]) continue;
                 NSString *p = [dir stringByAppendingPathComponent:name];
@@ -816,20 +877,84 @@ static BOOL LCHandlePackageInstall(char *const argv[]) {
         }
     }
 
-    if(!best) { LCStandInLog("apt install: no downloaded .deb found to hand to Union"); return NO; }
-
-    // Copy into the shared inbox with a .deb extension so Union routes it to the
-    // package inspector/installer (the guest's own copy may be cleared by apt).
-    NSString *inbox = [NSUserDefaults.lcAppGroupPath stringByAppendingPathComponent:@"LiveContainer/UnionInstallInbox"];
-    [fm createDirectoryAtPath:inbox withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *copy = [inbox stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"deb"]];
-    NSError *err = nil;
-    if(![fm copyItemAtPath:best toPath:copy error:&err]) {
-        LCStandInLog("apt install: couldn't copy %s: %s", best.lastPathComponent.UTF8String, err.localizedDescription.UTF8String ?: "?");
-        return NO;
+    if(best) {
+        NSString *inbox = [NSUserDefaults.lcAppGroupPath stringByAppendingPathComponent:@"LiveContainer/UnionInstallInbox"];
+        [fm createDirectoryAtPath:inbox withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *copy = [inbox stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"deb"]];
+        NSError *err = nil;
+        if(![fm copyItemAtPath:best toPath:copy error:&err]) {
+            LCStandInLog("apt install: couldn't copy %s: %s", best.lastPathComponent.UTF8String, err.localizedDescription.UTF8String ?: "?");
+            return NO;
+        }
+        LCStandInLog("apt install: handing %s to Union's installer", best.lastPathComponent.UTF8String);
+        LCSendInstallRequest([NSURL fileURLWithPath:copy].absoluteString);
+        return YES;
     }
-    LCStandInLog("apt install: handing %s to Union's installer", best.lastPathComponent.UTF8String);
-    LCSendInstallRequest([NSURL fileURLWithPath:copy].absoluteString);
+
+    // 3) nothing cached (the usual case: apt bailed before downloading). Find the
+    //    package in the saved repo lists and download its .deb ourselves.
+    if(!LCFakeRoot[0]) { LCStandInLog("apt install: no fake root, can't look up the package"); return NO; }
+
+    // Which package(s) is it installing? Everything after "install" that isn't a
+    // flag, a removal (trailing '-'), or a local path. "id=version" or "id".
+    NSMutableDictionary<NSString*,NSString*> *want = [NSMutableDictionary dictionary];
+    BOOL seenInstall = NO;
+    for(int i = 0; argv && argv[i]; i++) {
+        NSString *a = @(argv[i]);
+        if([a isEqualToString:@"install"]) { seenInstall = YES; continue; }
+        if(!seenInstall || [a hasPrefix:@"-"] || [a hasSuffix:@"-"] || [a containsString:@"/"]) continue;
+        NSString *pid = a, *ver = @"";
+        NSRange eq = [a rangeOfString:@"=" options:NSBackwardsSearch];
+        if(eq.location != NSNotFound) { pid = [a substringToIndex:eq.location]; ver = [a substringFromIndex:eq.location+1]; }
+        if(pid.length) want[pid] = ver;
+    }
+    if(want.count == 0) { LCStandInLog("apt install: no package named to install"); return NO; }
+
+    // Scan every saved Packages list for the wanted package(s). Pick the app one
+    // (Section ~ Application), then the largest — apps dwarf their library deps,
+    // which Union bundles itself anyway.
+    NSString *bestFilename = nil; unsigned long long bestFSize = 0; BOOL bestIsApp = NO;
+    for(NSString *rel in @[@"var/lib/apt/sileolists", @"var/lib/apt/lists",
+                           @"var/jb/var/lib/apt/sileolists", @"var/jb/var/lib/apt/lists"]) {
+        NSString *dir = [@(LCFakeRoot) stringByAppendingPathComponent:rel];
+        for(NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil] ?: @[]) {
+            if(![name containsString:@"Packages"]) continue;
+            NSString *text = [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:name]
+                                                       encoding:NSUTF8StringEncoding error:nil];
+            if(!text) continue;
+            for(NSString *stanza in [text componentsSeparatedByString:@"\n\n"]) {
+                NSString *pid = LCStanzaField(stanza, @"Package");
+                NSString *wantVer = pid ? want[pid] : nil;
+                if(!pid || !wantVer) continue;
+                NSString *ver = LCStanzaField(stanza, @"Version");
+                if(wantVer.length && ver && ![ver isEqualToString:wantVer]) continue;
+                NSString *fn = LCStanzaField(stanza, @"Filename");
+                if(!fn.length) continue;
+                unsigned long long sz = (unsigned long long)[LCStanzaField(stanza, @"Size") longLongValue];
+                BOOL isApp = ([(LCStanzaField(stanza, @"Section") ?: @"") rangeOfString:@"application"
+                                                                              options:NSCaseInsensitiveSearch].location != NSNotFound);
+                if(!bestFilename || (isApp && !bestIsApp) || (isApp == bestIsApp && sz >= bestFSize)) {
+                    bestFilename = fn; bestFSize = sz; bestIsApp = isApp;
+                }
+            }
+        }
+    }
+    if(!bestFilename) { LCStandInLog("apt install: package(s) not found in the saved repo lists"); return NO; }
+
+    // Don't hand the same package over twice for one tap (apt may retry).
+    static NSString *lastFile = nil; static NSTimeInterval lastAt = 0;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if(lastFile && [lastFile isEqualToString:bestFilename] && now - lastAt < 30) {
+        LCStandInLog("apt install: already handing this package over");
+        return YES;
+    }
+    lastFile = bestFilename; lastAt = now;
+
+    NSArray<NSString*> *bases = LCAptRepoBases();
+    LCStandInLog("apt install: fetching %s from %lu repo(s)", bestFilename.lastPathComponent.UTF8String, (unsigned long)bases.count);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool { LCDownloadDebAndHandoff(bestFilename, bases); }
+    });
     return YES;
 }
 
