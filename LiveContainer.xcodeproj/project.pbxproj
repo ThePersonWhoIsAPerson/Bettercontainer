@@ -194,6 +194,7 @@
 				DocumentPicker.m,
 				GuestPermissions.m,
 				Notification.m,
+				SystemAppSubstitutes.m,
 				TweakLoader.m,
 				"UIKit+GuestHooks.m",
 			);

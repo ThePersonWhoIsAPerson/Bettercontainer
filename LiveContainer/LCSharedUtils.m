@@ -2,6 +2,7 @@
 #import "FoundationPrivate.h"
 #import "UIKitPrivate.h"
 #import "utils.h"
+#include "../litehook/src/litehook.h"
 @import MachO;
 #import <objc/message.h>
 #import <ifaddrs.h>
@@ -21,6 +22,12 @@ NSString* FBSOpenApplicationOptionKeyActivateAsClassic = @"__ActivateAsClassic";
 NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
 
 @implementation LCSharedUtils
+
+// For TweakLoader, which doesn't link litehook. The filter returns true for
+// images where calls to `replacee` should go to `replacement`.
++ (void)rebindSymbol:(void *)replacee to:(void *)replacement onlyIn:(bool (*)(const void *header))filter {
+    litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, replacee, replacement, (bool (*)(const mach_header_u *))filter);
+}
 
 + (NSString*) teamIdentifier {
     static NSString* ans = nil;

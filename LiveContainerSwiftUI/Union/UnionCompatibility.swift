@@ -12,6 +12,8 @@ import Foundation
 struct UnionCompatibility {
     /// Features the app asks for that can't work in Union.
     var unavailable: [String] = []
+    /// Features Union replaces with its own, more limited version.
+    var limited: [String] = []
     /// The app asks to create code while it runs (JIT), which Union can turn on.
     var wantsJIT = false
 
@@ -20,6 +22,10 @@ struct UnionCompatibility {
     var message: String {
         var text = "This app asks for special iOS permissions that Union can't give it. These features won't work, and the app may close by itself:\n\n"
         text += unavailable.map { "• \($0)" }.joined(separator: "\n")
+        if !limited.isEmpty {
+            text += "\n\nUnion has its own version of these, which may not do everything:\n\n"
+            text += limited.map { "• \($0)" }.joined(separator: "\n")
+        }
         if wantsJIT {
             text += "\n\nIt also asks for JIT. You can turn that on in the app's settings after installing."
         }
@@ -73,11 +79,12 @@ struct UnionCompatibility {
         if asks(["proc_info-allow"]) {
             result.unavailable.append("Seeing details about other running apps")
         }
+        // Union has its own version of these two (TweakLoader/SystemAppSubstitutes.m).
         if asks(["com.apple.springboard.launchapplications"]) {
-            result.unavailable.append("Opening other apps by itself")
+            result.limited.append("Opening other apps: apps in Union, and some Home Screen apps")
         }
         if asks(["com.apple.springboard.CFUserNotification"]) {
-            result.unavailable.append("Showing system-style pop-ups")
+            result.limited.append("System-style pop-ups: shown inside the app")
         }
         if asks(["com.apple.security.exception.iokit-user-client-class"]) {
             result.unavailable.append("Talking directly to some hardware, such as graphics")
