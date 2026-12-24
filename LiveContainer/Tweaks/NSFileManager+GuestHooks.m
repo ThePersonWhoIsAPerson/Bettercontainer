@@ -90,6 +90,8 @@ void NSFMGuestHooksInit(void) {
     return ans;
 }
 
+@end
+
 // MARK: - Union fake-jailbreak environment
 // Spoofs the common on-disk markers that apps/tweaks look for to decide a
 // device is jailbroken, so jb-gated software will launch inside the guest.
