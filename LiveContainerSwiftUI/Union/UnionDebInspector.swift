@@ -217,7 +217,30 @@ enum UnionDebInspector {
                 continue
             }
 
-            let name = pendingLongName ?? str(0, 100)
+            // PAX extended header ('x'): "<len> path=<name>\n" records that
+            // describe the NEXT entry. A global one ('g') names nothing.
+            if typeflag == 0x78 || typeflag == 0x67 {
+                let end = min(dataStart + size, bytes.count)
+                if typeflag == 0x78, dataStart < end,
+                   let records = String(bytes: bytes[dataStart..<end], encoding: .utf8) {
+                    for record in records.split(separator: "\n") {
+                        if let r = record.range(of: " path=") { pendingLongName = String(record[r.upperBound...]) }
+                    }
+                }
+                idx = dataStart + blocks * 512
+                continue
+            }
+
+            // POSIX ustar ("ustar\0") keeps the folder in a separate "prefix"
+            // field. Perl's Archive::Tar, which many iOS .deb tools use, puts
+            // EVERY folder there, so reading only the name field loses the path.
+            // (GNU tar's "ustar " uses those bytes for something else.)
+            var headerName = str(0, 100)
+            if Array(block[257..<263]) == Array("ustar\0".utf8) {
+                let prefix = str(345, 155)
+                if !prefix.isEmpty { headerName = prefix + "/" + headerName }
+            }
+            let name = pendingLongName ?? headerName
             pendingLongName = nil
             let isFile = (typeflag == 0x30 || typeflag == 0) // '0' or NUL = regular file
             if !name.isEmpty {
