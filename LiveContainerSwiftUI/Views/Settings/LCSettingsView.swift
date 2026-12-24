@@ -151,6 +151,8 @@ struct LCSettingsView: View {
                 Section {
                     settingsRow("Debugging", icon: "ladybug.fill", color: .red,
                                 subtitle: "Checks, fixes and logs") { UnionDebugView() }
+                    settingsRow("System Info", icon: "cpu.fill", color: .teal,
+                                subtitle: "Live device readings (supported APIs)") { UnionSystemInfoView() }
                     settingsRow("About Union", icon: "info.circle.fill", color: .indigo, subtitle: nil) { aboutPage }
                     if sharedModel.developerMode {
                         settingsRow("Developer", icon: "hammer.fill", color: .red, subtitle: "Debug options") { developerPage }

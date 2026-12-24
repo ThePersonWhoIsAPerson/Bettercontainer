@@ -587,8 +587,17 @@ static void LCSetUpInstalling(void) {
             });
         }
     }
+    // MobileInstallationInstall is an optional fallback for apps that install
+    // through the C API instead of LSApplicationWorkspace. It isn't exported on
+    // every iOS version; its absence doesn't affect startup, so say so plainly
+    // rather than printing the generic "failed to replace a function".
     void *installer = dlopen("/System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation", RTLD_LAZY);
-    if(installer) LCReplaceFunction(dlsym(installer, "MobileInstallationInstall"), LCMobileInstallationInstall);
+    void *install = installer ? dlsym(installer, "MobileInstallationInstall") : NULL;
+    if(install) {
+        LCReplaceFunction(install, LCMobileInstallationInstall);
+    } else {
+        LCStandInLog("Note installing: MobileInstallationInstall isn't on this iOS; the app-install path (LSApplicationWorkspace) still works");
+    }
 }
 
 // What to install, or nil if this isn't an install link.
@@ -629,6 +638,27 @@ BOOL LCHandleInstallLink(NSURL *url, void (^completion)(BOOL)) {
         if(completion) completion(index == 0);
     });
     return YES;
+}
+
+#pragma mark - Dependency loading (diagnostics)
+
+// When a guest app tries to load a library that isn't here (e.g. a jailbreak
+// runtime like /usr/lib/systemhook.dylib), note it in the Stand-In Log so the
+// missing dependency is obvious. This only observes and reports: it calls the
+// real dlopen and returns its real result, never faking a load. dlerror() is
+// left untouched so the app's own error handling still works.
+
+static void *LCGuest_dlopen(const char *path, int mode) {
+    void *handle = dlopen(path, mode);
+    if(path && !handle) {
+        LCStandInLogOnce(path, "Load: %s is not available (the app asked to load it)", path);
+    }
+    return handle;
+}
+
+static void LCSetUpDependencyLogging(void) {
+    LCReplaceFunction(dlopen, LCGuest_dlopen);
+    LCStandInLog("OK dependency logging: missing libraries the app loads will be named");
 }
 
 #pragma mark - Other running apps
@@ -759,6 +789,7 @@ static void LCSystemStandInsInit(void) {
                  UIDevice.currentDevice.systemVersion.UTF8String, NSUserDefaults.isLiveProcess ? "multitask" : "full screen");
     LCSetUpFiles();
     LCSetUpPickedFolder();
+    LCSetUpDependencyLogging();
     LCSetUpAppList();
     LCSetUpProcessList();
     LCSetUpHardware();
