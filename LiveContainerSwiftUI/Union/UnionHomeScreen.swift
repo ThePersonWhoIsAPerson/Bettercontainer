@@ -181,6 +181,29 @@ final class UnionHomeScreen: ObservableObject {
         save()
     }
 
+    /// Merge app records from a backup into the list (doesn't reinstall; the user
+    /// can Refresh All to re-sign them from their kept originals). Returns how
+    /// many were newly added.
+    @discardableResult
+    func restore(apps restored: [UnionHomeScreenApp]) -> Int {
+        var added = 0
+        for app in restored where !apps.contains(where: { $0.originalBundleID == app.originalBundleID }) {
+            apps.append(app); added += 1
+        }
+        apps.sort { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        save()
+        return added
+    }
+
+    /// Whether Union still holds the original IPA for an app, so it can re-sign
+    /// and restore it locally without re-downloading.
+    func hasLocalBackup(_ app: UnionHomeScreenApp) -> Bool {
+        FileManager.default.fileExists(atPath: Self.originals.appendingPathComponent("\(app.originalBundleID).ipa").path)
+    }
+    var localBackupCount: Int {
+        apps.filter { hasLocalBackup($0) }.count
+    }
+
     // MARK: Install
 
     /// Downloads (if needed), signs and installs an app on the Home Screen.
@@ -281,7 +304,15 @@ final class UnionHomeScreen: ObservableObject {
         // JIT uses; on Wi-Fi they're no-ops.
         let signed: URL
         var usedImportedCert = false
-        if let cert = UnionCertStore.shared.active {
+        // If the chosen signer has expired / can't be read, fall back to another
+        // valid certificate you own (or the Apple Account) so the app still
+        // installs. This never revives a dead certificate — it signs with a
+        // genuinely valid one instead.
+        let (effectiveCert, switched) = UnionCertStore.shared.effectiveSigner()
+        if let switched {
+            UnionLog.add("Signer “\(switched.from)” isn’t usable; signing with “\(switched.to)” instead.")
+        }
+        if let cert = effectiveCert {
             // Feather-style: sign with an imported certificate + profile, no
             // Apple Account involved. Produces the signed .app directly.
             update(task, "Signing with \(cert.name)…", 0.4)

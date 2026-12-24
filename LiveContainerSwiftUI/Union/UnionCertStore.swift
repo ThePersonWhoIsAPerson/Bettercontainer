@@ -23,6 +23,35 @@ struct UnionImportedCert: Codable, Identifiable, Equatable {
     var isExpired: Bool { expiresAt.map { $0 < Date() } ?? false }
 }
 
+/// How healthy a stored certificate is right now. Union uses this to warn before
+/// a certificate dies and to automatically fall back to another certificate you
+/// own, so apps keep working. It never tries to keep an *invalid* certificate
+/// alive — it only reads a certificate's real state and prefers a valid one.
+enum UnionCertHealth: Equatable {
+    case valid(daysLeft: Int)
+    case expiringSoon(daysLeft: Int)
+    case expired
+    case unreadable     // the .p12 won't open (wrong stored password / corrupt), or its chain is bad
+    case missingFiles   // the .p12 / profile isn't on disk
+
+    /// Can this certificate sign an install today?
+    var isUsable: Bool {
+        switch self { case .valid, .expiringSoon: return true; default: return false }
+    }
+    var daysLeft: Int? {
+        switch self { case .valid(let d), .expiringSoon(let d): return d; default: return nil }
+    }
+    var label: String {
+        switch self {
+        case .valid(let d): return "Valid · \(d) day\(d == 1 ? "" : "s") left"
+        case .expiringSoon(let d): return "Expiring soon · \(d) day\(d == 1 ? "" : "s") left"
+        case .expired: return "Expired"
+        case .unreadable: return "Can’t be read"
+        case .missingFiles: return "Files missing"
+        }
+    }
+}
+
 final class UnionCertStore: ObservableObject {
     static let shared = UnionCertStore()
 
@@ -91,6 +120,26 @@ final class UnionCertStore: ObservableObject {
         return cert
     }
 
+    /// Restore a certificate from a backup: writes its files + password and lists
+    /// it. If the same certificate (name + team + expiry) is already present, its
+    /// files are refreshed in place instead of adding a duplicate.
+    @discardableResult
+    func restore(name: String, teamID: String?, expiresAt: Date?, p12: Data, password: String, provision: Data) -> UnionImportedCert {
+        if let existing = certs.first(where: { $0.name == name && $0.teamID == teamID && $0.expiresAt == expiresAt }) {
+            try? p12.write(to: p12URL(existing.id))
+            try? provision.write(to: provisionURL(existing.id))
+            setPassword(password, for: existing.id)
+            return existing
+        }
+        let cert = UnionImportedCert(name: name, teamID: teamID, expiresAt: expiresAt)
+        try? p12.write(to: p12URL(cert.id))
+        try? provision.write(to: provisionURL(cert.id))
+        setPassword(password, for: cert.id)
+        certs.append(cert)
+        persist()
+        return cert
+    }
+
     func remove(_ cert: UnionImportedCert) {
         try? FileManager.default.removeItem(at: p12URL(cert.id))
         try? FileManager.default.removeItem(at: provisionURL(cert.id))
@@ -105,6 +154,53 @@ final class UnionCertStore: ObservableObject {
         guard let p12 = try? Data(contentsOf: p12URL(id)),
               let provision = try? Data(contentsOf: provisionURL(id)) else { return nil }
         return (p12, password(for: id) ?? "", provision)
+    }
+
+    // MARK: - Health & automatic fallback
+
+    /// The certificate's real state right now. Reads the certificate itself (not
+    /// just the cached date) and checks it opens and its chain is sound. This is
+    /// detection only — it changes nothing and keeps nothing alive.
+    func health(for cert: UnionImportedCert, soonDays: Int = 7) -> UnionCertHealth {
+        guard FileManager.default.fileExists(atPath: p12URL(cert.id).path),
+              FileManager.default.fileExists(atPath: provisionURL(cert.id).path) else { return .missingFiles }
+        guard let material = material(for: cert.id),
+              let wrapper = try? LCCertWrapper.certificate(withPKCS12Data: material.p12, password: material.password) else {
+            // Can't open the key → can't sign with it. If we already knew it was
+            // past its date, say so; otherwise it's unreadable.
+            if let exp = cert.expiresAt, exp < Date() { return .expired }
+            return .unreadable
+        }
+        let expiry = wrapper.notValidAfter      // the certificate's own date, not the cached one
+        if expiry < Date() { return .expired }
+        // checkValidity verifies the certificate chain. It is NOT a live OCSP
+        // revocation query — Union never blocks or spoofs Apple's OCSP. A thrown
+        // error here means the chain no longer validates, so the cert is unusable.
+        let chainOK = (try? wrapper.checkValidity()) != nil
+        if !chainOK { return .unreadable }
+        let days = max(0, Int((expiry.timeIntervalSinceNow / 86400).rounded(.up)))
+        return days <= soonDays ? .expiringSoon(daysLeft: days) : .valid(daysLeft: days)
+    }
+
+    /// The best currently-usable certificate you own (most days left first),
+    /// optionally skipping one. Used to fall back automatically when the chosen
+    /// signer has died. Returns nil if none of your imported certs are usable
+    /// (the caller can then fall back to the Apple Account).
+    func bestValidSigner(excluding excludedID: UUID? = nil) -> UnionImportedCert? {
+        certs.filter { $0.id != excludedID && health(for: $0).isUsable }
+             .max { (health(for: $0).daysLeft ?? 0) < (health(for: $1).daysLeft ?? 0) }
+    }
+
+    /// The signer to actually use for an install, given the user's chosen cert.
+    /// If their choice is dead, prefer another valid cert they own; the result's
+    /// `switched` says a fallback happened (and to what), so callers can log it.
+    func effectiveSigner() -> (cert: UnionImportedCert?, switched: (from: String, to: String)?) {
+        guard let chosen = active else { return (nil, nil) }   // Apple Account
+        if health(for: chosen).isUsable { return (chosen, nil) }
+        if let alt = bestValidSigner(excluding: chosen.id) {
+            return (alt, (from: chosen.name, to: alt.name))
+        }
+        return (nil, (from: chosen.name, to: "Apple Account"))
     }
 
     // MARK: - Password keychain storage
