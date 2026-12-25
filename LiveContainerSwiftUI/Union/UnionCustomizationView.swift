@@ -49,6 +49,16 @@ struct UnionCustomizationView: View {
     var body: some View {
         Form {
             Section {
+                NavigationLink {
+                    UnionLauncherView()
+                } label: {
+                    Label("Home Screen launcher", systemImage: "square.grid.3x3.fill")
+                }
+            } footer: {
+                Text("Union's own editable Home Screen for your guest apps: movable icons, folders, themed wallpaper, saved layout. (This is Union's in-app screen, not the system Home Screen — that would need a jailbreak.)")
+            }
+
+            Section {
                 Text("Give the apps you run inside Union their own custom Home Screen icons — the Apple-supported way, no jailbreak. Each app has a launch link below; add it to a Shortcut with any icon and it becomes a normal-looking Home Screen icon that opens that app in Union.")
                     .font(.footnote)
                     .foregroundColor(.secondary)
