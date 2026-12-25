@@ -18,6 +18,11 @@
 import SwiftUI
 import UIKit
 
+/// A guest app's icon, or a default placeholder. IconImageView needs a non-optional UIImage.
+private func unionIcon(_ app: LCAppModel?, dark: Bool) -> UIImage {
+    app?.appInfo.iconIsDarkIcon(dark) ?? (UIImage(named: "DefaultIcon") ?? UIImage())
+}
+
 // MARK: - Model
 
 struct UnionLauncherFolder: Codable, Identifiable, Hashable {
@@ -260,7 +265,7 @@ struct UnionLauncherView: View {
         } else if let bundleId = slot.bundleId {
             Button { if !editing { launch(bundleId) } } label: {
                 VStack(spacing: 6) {
-                    IconImageView(icon: model(bundleId)?.appInfo.iconIsDarkIcon(darkIcon))
+                    IconImageView(icon: unionIcon(model(bundleId), dark: darkIcon))
                         .frame(width: 60, height: 60)
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     Text(model(bundleId)?.appInfo.displayName() ?? bundleId)
@@ -279,7 +284,7 @@ struct UnionLauncherView: View {
             .overlay(
                 LazyVGrid(columns: [GridItem(.fixed(22), spacing: 3), GridItem(.fixed(22), spacing: 3)], spacing: 3) {
                     ForEach(first, id: \.self) { b in
-                        IconImageView(icon: model(b)?.appInfo.iconIsDarkIcon(darkIcon))
+                        IconImageView(icon: unionIcon(model(b), dark: darkIcon))
                             .frame(width: 22, height: 22)
                             .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
                     }
@@ -307,7 +312,7 @@ struct UnionLauncherView: View {
                                 Spacer()
                                 Text("\(folder.bundleIds.count)").foregroundColor(.secondary)
                             } else if let b = slot.bundleId {
-                                IconImageView(icon: model(b)?.appInfo.iconIsDarkIcon(darkIcon))
+                                IconImageView(icon: unionIcon(model(b), dark: darkIcon))
                                     .frame(width: 32, height: 32)
                                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 Text(model(b)?.appInfo.displayName() ?? b).lineLimit(1)
@@ -388,7 +393,7 @@ private struct FolderDetailView: View {
                     if let folder, !folder.bundleIds.isEmpty {
                         ForEach(folder.bundleIds, id: \.self) { b in
                             HStack {
-                                IconImageView(icon: model(b)?.appInfo.iconIsDarkIcon(darkIcon))
+                                IconImageView(icon: unionIcon(model(b), dark: darkIcon))
                                     .frame(width: 32, height: 32)
                                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                                 Text(model(b)?.appInfo.displayName() ?? b).lineLimit(1)
@@ -438,7 +443,7 @@ private struct AddToFolderView: View {
                     store.addToFolder(bundleId: b, folderId: folderId)
                 } label: {
                     HStack {
-                        IconImageView(icon: model(b)?.appInfo.iconIsDarkIcon(darkIcon))
+                        IconImageView(icon: unionIcon(model(b), dark: darkIcon))
                             .frame(width: 32, height: 32)
                             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         Text(model(b)?.appInfo.displayName() ?? b).lineLimit(1)

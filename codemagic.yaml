@@ -7,6 +7,8 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 60
     environment:
+      groups:
+        - github_release   # holds GH_RELEASE_TOKEN (add it in the Codemagic UI, Secure)
       xcode: 27.2
       vars:
         scheme: LiveContainer
@@ -24,5 +26,40 @@ workflows:
       - name: Create IPA
         script: |
           sh .github/build_github.sh
+      - name: Publish to GitHub Release
+        script: |
+          # Uploads Union.ipa to a rolling "ci-latest" prerelease on the repo, so the
+          # build is downloadable directly from GitHub. Needs GH_RELEASE_TOKEN set as an
+          # encrypted Codemagic env var (a PAT with Contents: read/write on this repo).
+          # Skips cleanly if the token is absent, so builds never fail for lack of it.
+          if [ -z "$GH_RELEASE_TOKEN" ]; then
+            echo "GH_RELEASE_TOKEN not set; skipping GitHub Release publish."
+            exit 0
+          fi
+          REPO="ThePersonWhoIsAPerson/Bettercontainer"
+          TAG="ci-latest"
+          API="https://api.github.com"
+          UPLOADS="https://uploads.github.com"
+          AUTH="Authorization: Bearer $GH_RELEASE_TOKEN"
+          ACCEPT="Accept: application/vnd.github+json"
+          SHA=$(git rev-parse HEAD)
+          # Remove any existing ci-latest release + tag so the asset is replaced cleanly.
+          REL_ID=$(curl -s -H "$AUTH" -H "$ACCEPT" "$API/repos/$REPO/releases/tags/$TAG" | grep -o '"id":[0-9]*' | head -1 | sed 's/"id"://')
+          if [ -n "$REL_ID" ]; then
+            curl -s -X DELETE -H "$AUTH" "$API/repos/$REPO/releases/$REL_ID" >/dev/null
+          fi
+          curl -s -X DELETE -H "$AUTH" "$API/repos/$REPO/git/refs/tags/$TAG" >/dev/null 2>&1 || true
+          # Create a fresh prerelease at the built commit.
+          CREATE=$(curl -s -X POST -H "$AUTH" -H "$ACCEPT" "$API/repos/$REPO/releases" \
+            -d "{\"tag_name\":\"$TAG\",\"target_commitish\":\"$SHA\",\"name\":\"Union CI build\",\"body\":\"Automated Union.ipa build from commit $SHA.\",\"prerelease\":true}")
+          NEW_ID=$(printf '%s' "$CREATE" | grep -o '"id":[0-9]*' | head -1 | sed 's/"id"://')
+          if [ -z "$NEW_ID" ]; then
+            echo "Failed to create release:"; echo "$CREATE"; exit 1
+          fi
+          # Upload the IPA.
+          curl -s -X POST -H "$AUTH" -H "Content-Type: application/octet-stream" \
+            --data-binary @Union.ipa \
+            "$UPLOADS/repos/$REPO/releases/$NEW_ID/assets?name=Union.ipa" >/dev/null
+          echo "Published Union.ipa to GitHub release '$TAG' at $SHA."
     artifacts:
       - Union.ipa
