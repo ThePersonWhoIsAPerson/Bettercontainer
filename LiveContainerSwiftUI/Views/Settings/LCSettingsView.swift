@@ -160,6 +160,8 @@ struct LCSettingsView: View {
                                 subtitle: "Probe what the sandbox allows") { UnionCapabilityScannerView() }
                     settingsRow("Readiness Assessment", icon: "checkmark.seal.fill", color: .purple,
                                 subtitle: "~10-min device & jailbreak readiness (honest)") { UnionReadinessView() }
+                    settingsRow("Customization", icon: "wand.and.stars", color: .orange,
+                                subtitle: "Custom Home Screen icons & launchers for your apps") { UnionCustomizationView() }
                     settingsRow("Packages", icon: "shippingbox.fill", color: .brown,
                                 subtitle: "Install & manage .deb / .tipa / .ipa in one place") { UnionPackagesView() }
                     settingsRow("Package Inspector", icon: "doc.text.magnifyingglass", color: .brown,
