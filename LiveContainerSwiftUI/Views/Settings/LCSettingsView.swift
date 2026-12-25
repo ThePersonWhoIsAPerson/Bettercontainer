@@ -158,6 +158,8 @@ struct LCSettingsView: View {
                                 subtitle: "Live device readings (supported APIs)") { UnionSystemInfoView() }
                     settingsRow("Capability Scanner", icon: "antenna.radiowaves.left.and.right", color: .blue,
                                 subtitle: "Probe what the sandbox allows") { UnionCapabilityScannerView() }
+                    settingsRow("Readiness Assessment", icon: "checkmark.seal.fill", color: .purple,
+                                subtitle: "~10-min device & jailbreak readiness (honest)") { UnionReadinessView() }
                     settingsRow("Packages", icon: "shippingbox.fill", color: .brown,
                                 subtitle: "Install & manage .deb / .tipa / .ipa in one place") { UnionPackagesView() }
                     settingsRow("Package Inspector", icon: "doc.text.magnifyingglass", color: .brown,
